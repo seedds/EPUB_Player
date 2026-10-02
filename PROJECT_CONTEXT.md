@@ -315,6 +315,11 @@
   - refresh could collapse the visible library when files could not be verified safely
 
 ### Risks
+- Readium 3.8 can add a decoration twice when `apply(decorations:)` lands while a freshly
+  loaded spread is still initializing, which left the previous read-aloud clip highlighted
+  next to the current one. `EPUBNavigatorHost.decorationAddReplacesExistingScript` works
+  around it (regression test: `ReadAloudDecorationTests`). Readium fixed it upstream after
+  3.11 (`isSpreadInitialized`); remove the workaround when bumping past that release.
 - Fresh-install runtime behavior has not yet been fully validated end-to-end.
 - A wholly unreadable `state.json` is preserved as `state-corrupt-<timestamp>.json`, but
   there is still no user-visible recovery UI and the backups are never pruned.
@@ -340,10 +345,16 @@ B1–B16) have both landed. Still open, all LOW and recorded only:
   password is set (the Host check blocks DNS rebinding).
 - `Book` is `nonisolated` with `MainActor.assumeIsolated` in the store observer; every
   mutation site is main-actor today, but the compiler does not enforce it.
-- **A22 from the first review (needs on-device confirmation):** `shouldClearSavedClip` may
-  clear the resume point after a successful mid-session overlay reload.
+- **A22 from the first review** is confirmed deterministic by the third pass (C5): every
+  successful mid-session overlay reload clears the resume point.
 - Second-pass items that still want a device check: a Sepia/Gray background surviving an
   app switch under the System theme; auto-lock returning after a two-level pop while playing.
+
+The 2026-10-02 third pass fixed C1–C3 (Stop Server mid-import locking the Books tab; read
+paths recreating `Books/` and defeating the refresh guard; debug-log rotation thrash). Its
+open items, C4–C16 (MEDIUM) and a LOW list, are in CODE_REVIEW.md; the bookmark-toggle
+(C4), A22 (C5), and bookmark-dropping-on-failed-preparation (C6) items are the next
+priorities.
 
 ## 8. Next Steps
 

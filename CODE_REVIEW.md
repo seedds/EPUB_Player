@@ -468,3 +468,111 @@ Behaviour change to note: the upload page's `/api/books` list now follows the in
 instead of always newest-first.
 
 Tests: 156 → 169, all green.
+
+
+---
+
+# Third pass (2026-10-02)
+
+A fresh read of the whole app after the second pass, by five parallel reviewers (playback,
+reader views, upload server, import/persistence, app shell/fonts/CI). Items already fixed or
+recorded above were excluded unless the earlier fix turned out incomplete. Every HIGH and
+MEDIUM item was re-checked against the code; LOW items were spot-checked. Line numbers are
+as of `80ee480`.
+
+Checked and sound: upload path traversal, XSS, cross-site requests, DNS rebinding, request
+smuggling, constant-time auth; XML hardening and per-entry decompression limits; atomic
+`state.json` writes with partial/corrupt backups; coordinator generation guards; security-
+scoped access in both file importers; swipe-delete indexing.
+
+## Fixed in this pass
+
+| # | Finding | Fix |
+|---|---|---|
+| C1 | Stop Server during an import left `isImportingBooks` true forever: `stop()` nils `importTask`, so the cancelled task's identity-guarded reset (`UploadServerController.swift:320`) never ran. The Books tab's import overlay and `allowsHitTesting(!isBusy)` locked the library until relaunch. Gap in second-pass A4. | `stop()` calls a shared `resetImportProgress()`; the cancelled task skips error reporting, the per-item counters, and progress callbacks. Test. |
+| C2 | The refresh guard for a missing `Books/` was defeated by read paths: `bookFileURL` resolved against `booksDirectory()`, which creates the folder. Opening a book, restoring a cover, or `/api/books` recreated an empty `Books/`, and the next refresh trusted the empty scan and deleted every record. | `booksDirectory(create:)`; `bookFileURL` and `booksDirectoryExists` use `create: false`. Write paths (import, staging, rename, scan) still create. Test. |
+| C3 | Once the debug log reached 1 MiB, `rotate()` trimmed to just under the cap, so nearly every later line crossed it again and re-read/re-wrote the whole file (release builds too). | Trim to `maxFileBytes / 2`. Test. |
+
+## Open — MEDIUM
+
+**Reader / positions**
+- **C4. Toolbar bookmark toggle can delete a bookmark in another chapter.** `matchingBookmark()`
+  (`ReaderView.swift:893-905`) matches on `playback.currentClip` without the
+  `shouldAttachClip` gate the snapshot uses (gap in first-pass A9). Paused clip in chapter 3,
+  user on chapter 8 → icon filled → tap removes the chapter-3 bookmark. Fix: one shared
+  predicate for both.
+- **C5. A22 is deterministic.** `defer { overlayReloadDepth -= 1 }` (`ReaderView.swift:593`)
+  runs in the same synchronous step as `load()` returning; `.onChange(of: currentClipIndex)`
+  is delivered later at depth 0, so every successful mid-session reload clears the resume
+  point (and `onDisappear` clears it again). `testClearsOnGenuineUserStop` covers a state no
+  user action produces. Fix: re-select the saved clip after `load()` succeeds.
+- **C6. Failed/empty overlay preparation after a re-import deletes whole bookmarks.**
+  `MediaOverlayPreparationCoordinator.swift:162-166, 184-189` → `droppingClipPositions`
+  (`BookPositionValidator.swift:134-143`) drops records that still have a text locator. Fix:
+  strip clip fields only; keep `pendingClipPositionRevalidation` on failure.
+- **C7. Renaming or moving a book in Files loses its bookmarks/history/position.** Refresh
+  matches by filename only (`BookImportService.swift:188-214`); size + mtime are already
+  stored and would identify a rename.
+- **C8. Deleting a book whose EPUB is already gone leaks its caches (incl. AudioCache).**
+  `removeItem` throws "no such file" and skips `removeAllCachedAssets` in the same `do`
+  (`BookImportService.swift:383-390`).
+
+**Playback**
+- **C9. A failed `AVPlayerItem` is reused → silent `.playing`, screen kept awake.**
+  `applyPreparedPlayer` reuses on `currentItem != nil` (`MediaOverlayPlaybackController.swift:552`);
+  `handleItemFailure` keeps `loadedAudioPath`; status KVO is `.new`-only.
+- **C10. Zero-length/inverted clips play through the rest of the file, then replay it.** No
+  boundary observer unless `clipEnd > clipBegin` (`:835`); the seamless guard never checks
+  `currentTime < next.clipEnd`. Needs a SMIL with such clips (aeneas can emit them).
+- **C11. Can't pull back from a resource that fits one screen.** `currentBoundaryEdge()`
+  (`EPUBNavigatorHost.swift:262-279`) checks `.bottom` first; progression is `0...1`.
+
+**Upload server**
+- **C12. Slowloris protection ineffective, pre-auth.** The idle timer resets per chunk during
+  the header phase (`LocalUploadServer.swift:441`); 16 slots (`:151`). Fix: fixed header
+  deadline.
+- **C13. Non-ASCII passwords can't be entered from the browser.** Raw header (`:1036`) +
+  UTF-8 header decode (`HTTPUploadRequest.swift:14`). Fix: percent-encode in the page.
+- **C14. "Require Password" with an empty password starts an open server** while the toggle
+  shows ON (`UploadServerController.swift:143`); Start also reads the password before the
+  `onChange` trim (`ContentView.swift:637-645` vs `:736`).
+
+**Library / settings**
+- **C15. Custom font weights ignored.** No weight on `ImportedFontFile`; `CSSFontFace` built
+  without one (`CustomFontStore.swift:230`). A static family declares every face as 400, the
+  last (e.g. Thin) wins; bold is synthesized.
+- **C16. Refresh's "skipped N files" message is never visible**: the overlay is cleared by a
+  `defer` as refresh returns (`ContentView.swift:227-230`).
+
+## Open — LOW
+
+- Possible crash (narrow window): `normalizedClipResourceHrefs` re-syncs one render after
+  `clips` (`ReaderView.swift:397`) while the matcher indexes `clips` by href index
+  (`ClipLocationMatcher.swift:116`).
+- Playback: open-time resume navigation runs before the navigator is mounted (`ReaderView.swift:870`);
+  `load()` doesn't silence playback started during its decode; teardown doesn't pause or
+  deactivate the session and the idle-deactivation task holds the controller 60 s
+  (second-pass A3 gap); `selectClip` deactivates then reactivates the session per tap;
+  skip-forward inside a long clip seeks back to its start; one `clipBegin="nan"` fails the
+  whole book; a superseded start's detached audio extraction isn't cancelled; `audioDuration`
+  writes its cache without the generation check (A19 gap).
+- Positions: validator drops fragmentless-clip records and rewinds shared-fragment
+  sub-clips (`BookPositionValidator.swift:96-104, 172-180`); two hot paths still normalize
+  every clip href (`ReaderView.swift:1008, 1859`); rapid A+ taps may drift the position.
+- Storage: A13 gap (leading-dot names accepted on upload/import); `.import-<UUID>-` adds 45
+  bytes so long CJK names fail; deleting `Documents` while suspended is undone by the next
+  save; one undecodable bookmark drops the whole `Book`; orphaned caches never swept;
+  refresh/import act on references captured before long awaits while the HTTP API mutates;
+  case-only name clash overwrites on case-insensitive volumes (Simulator/Mac only).
+- Upload: concurrent uploads bypass the 256 MB margin; fonts unvalidated with the 5 GB cap;
+  A12 gap (queued uploads leak if the app is killed); stale upload rows (progress after
+  stop, clean FIN unreported, failed rows unbounded); early rejections may surface as
+  "Network error"; `/api/books` stats every file on main.
+- UI: re-imported cover keeps the old thumbnail (`ContentView.swift:532, 576`); tapping the
+  selected theme resets the background (`:1089`); the colour editor loses hue at the edges.
+- Build/release: the release workflow isn't gated on tests; `publish_testflight.sh` bumps the
+  version before archiving; no `PrivacyInfo.xcprivacy` (FileTimestamp, DiskSpace reasons);
+  upload-server types are implicitly main-actor but run on a queue (Swift 6 blocker). The
+  `var thisTask` capture warning is harmless today (captured by reference; verified).
+
+Tests: 169 → 172.
