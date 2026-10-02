@@ -82,4 +82,36 @@ final class DebugLogTests: XCTestCase {
         )
     }
 
+    /// Rotation must leave headroom. Trimming back to just under the cap meant
+    /// the next line crossed it again, so once the log was full almost every
+    /// line re-read and re-wrote the whole file.
+    func testRotationLeavesHeadroomSoNextLinesDoNotRotateAgain() throws {
+        let maxFileBytes = 1000
+        let log = DebugLog(capacity: 10, maxFileBytes: maxFileBytes, tailReadBytes: 4096)
+
+        // Write until the first rotation shrinks the file.
+        var previousSize = 0
+        var didRotate = false
+        for index in 0..<1000 {
+            log.log("filler line \(index)")
+            log.flush()
+            let size = try logFileSize()
+            if size < previousSize {
+                didRotate = true
+                previousSize = size
+                break
+            }
+            previousSize = size
+        }
+        XCTAssertTrue(didRotate, "The log never rotated")
+        XCTAssertLessThanOrEqual(previousSize, maxFileBytes / 2, "Rotation kept more than half the cap")
+
+        for step in 0..<5 {
+            log.log("after rotation \(step)")
+            log.flush()
+            let size = try logFileSize()
+            XCTAssertGreaterThan(size, previousSize, "Line \(step) after a rotation triggered another rotation")
+            previousSize = size
+        }
+    }
 }

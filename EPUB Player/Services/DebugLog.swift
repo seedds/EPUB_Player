@@ -94,9 +94,13 @@ private final class DebugLogFileSink: @unchecked Sendable {
         return handle
     }
 
-    /// Truncates the file to its last `maxFileBytes`, dropping the leading
+    /// Truncates the file to its last `maxFileBytes / 2`, dropping the leading
     /// partial line. This is the only thing that stops the log growing without
     /// limit. Runs on `queue`, so reading the (bounded) file here is off-main.
+    ///
+    /// Trimming to half leaves headroom. Trimming to just under the cap meant
+    /// the very next line crossed it again, so once the log was full almost
+    /// every line re-read and re-wrote the whole file.
     private func rotate() {
         try? fileHandle?.close()
         fileHandle = nil
@@ -106,8 +110,9 @@ private final class DebugLogFileSink: @unchecked Sendable {
             return
         }
 
-        var tail = Data(data.suffix(maxFileBytes))
-        if data.count > maxFileBytes,
+        let keptBytes = maxFileBytes / 2
+        var tail = Data(data.suffix(keptBytes))
+        if data.count > keptBytes,
            let newlineIndex = tail.firstIndex(of: 0x0A) {
             tail = tail.subdata(in: tail.index(after: newlineIndex)..<tail.endIndex)
         }
