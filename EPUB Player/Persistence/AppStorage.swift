@@ -36,10 +36,17 @@ enum AppStorage {
         )
     }
 
-    private static let booksDirectoryName = "Books"
+    nonisolated private static let booksDirectoryName = "Books"
 
-    nonisolated static func booksDirectory() throws -> URL {
-        try ensureDirectory(documentsDirectory().appendingPathComponent(booksDirectoryName, isDirectory: true))
+    /// `create: false` returns the URL without creating the directory. Every
+    /// path that only *reads* a book must use it: refresh treats a missing
+    /// library directory as "files unavailable", and a lookup that recreated
+    /// it empty (opening a book, restoring a cover, listing books for the
+    /// upload page) made the next refresh's empty scan look authoritative and
+    /// wiped every record.
+    nonisolated static func booksDirectory(create: Bool = true) throws -> URL {
+        let url = try documentsDirectory(create: create).appendingPathComponent(booksDirectoryName, isDirectory: true)
+        return create ? try ensureDirectory(url) : url
     }
 
     /// Whether the library directory is present, *without* creating it.
@@ -50,11 +57,10 @@ enum AppStorage {
     /// scan of a recreated directory would otherwise look like proof that the
     /// user deleted every book.
     nonisolated static func booksDirectoryExists() -> Bool {
-        guard let documentsDirectory = try? documentsDirectory() else {
+        guard let libraryDirectory = try? booksDirectory(create: false) else {
             return false
         }
 
-        let libraryDirectory = documentsDirectory.appendingPathComponent(booksDirectoryName, isDirectory: true)
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: libraryDirectory.path, isDirectory: &isDirectory)
         return exists && isDirectory.boolValue
@@ -160,7 +166,7 @@ enum AppStorage {
         }
 
         return try validatedStoredFileURL(
-            base: booksDirectory(),
+            base: booksDirectory(create: false),
             storedFilename: components[1],
             originalStoredPath: storedPath
         )

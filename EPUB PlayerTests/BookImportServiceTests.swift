@@ -254,6 +254,30 @@ final class BookImportServiceTests: XCTestCase {
         )
     }
 
+    /// Resolving a book's file URL — opening it, restoring its cover, listing
+    /// it for the upload page — used to recreate an empty `Books/` as a side
+    /// effect. The refresh guard above then saw a directory that existed,
+    /// trusted its empty scan, and wiped the library.
+    func testResolvingBookURLDoesNotRecreateVanishedBooksDirectory() async throws {
+        let url = try makeEPUBFile(named: "keeper.epub", title: "Keeper")
+        let imported = try await BookImportService.importBook(from: url, filename: "keeper.epub", store: store)
+        let book = try XCTUnwrap(imported)
+        try FileManager.default.removeItem(at: try AppStorage.booksDirectory())
+
+        _ = try book.resolvedEPUBFileURL()
+        XCTAssertFalse(AppStorage.booksDirectoryExists(), "Resolving a book URL recreated the library directory")
+
+        do {
+            _ = try await BookImportService.refreshBooksFromDocuments(store: store)
+            XCTFail("Refresh must refuse to wipe a non-empty library it cannot verify")
+        } catch let error as BookImportError {
+            guard case .libraryFilesUnavailable = error else {
+                return XCTFail("Wrong error: \(error)")
+            }
+        }
+        XCTAssertEqual(store.books.count, 1)
+    }
+
     /// The genuine case must still work: when the user really has deleted
     /// their books, refresh should prune the stale records.
     func testRefreshRemovesRecordsWhenFilesAreGenuinelyDeleted() async throws {
