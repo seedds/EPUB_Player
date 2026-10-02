@@ -53,4 +53,33 @@ final class UploadServerControllerTests: XCTestCase {
         XCTAssertNotNil(controller.manualImportErrorMessage, "The second import must actually have been processed")
         XCTAssertFalse(controller.isImportingBooks)
     }
+
+    /// Stopping the server while an import is under way left `isImportingBooks`
+    /// stuck at true: the cancelled task's trailing reset is identity-guarded
+    /// against the handle `stop()` clears, so it never ran, and the Books tab's
+    /// import overlay blocked the library until relaunch.
+    func testStopDuringImportClearsImportingState() async throws {
+        let controller = UploadServerController()
+        let missingEPUB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(UUID().uuidString).epub", isDirectory: false)
+
+        controller.importBooks(from: [missingEPUB], store: store)
+
+        // Run the import task until it is suspended inside `importBook`.
+        var attempts = 0
+        while !controller.isImportingBooks, attempts < 1000 {
+            await Task.yield()
+            attempts += 1
+        }
+        XCTAssertTrue(controller.isImportingBooks, "The import never started")
+
+        controller.stop()
+        XCTAssertFalse(controller.isImportingBooks, "stop() must clear the importing state")
+
+        // Let the cancelled task unwind; it must not touch the reset state.
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(controller.isImportingBooks)
+        XCTAssertEqual(controller.completedImportCount, 0, "A cancelled task must not advance the counters")
+        XCTAssertNil(controller.manualImportErrorMessage, "A stop-cancelled import is not an error to surface")
+    }
 }

@@ -256,6 +256,11 @@ final class UploadServerController: ObservableObject {
             }
         }
         pendingImports = []
+        // The cancelled task's trailing reset is identity-guarded against the
+        // handle cleared above, so it no longer runs. Without resetting here,
+        // `isImportingBooks` stayed true and the Books tab's import overlay
+        // blocked the library until relaunch.
+        resetImportProgress()
         activeUploads = []
         status = .stopped
     }
@@ -292,11 +297,7 @@ final class UploadServerController: ObservableObject {
         }
 
         if !isImportingBooks, pendingImports.isEmpty {
-            completedImportCount = 0
-            totalImportCount = 0
-            importProgress = 0
-            importStatus = ""
-            currentImportFilename = nil
+            resetImportProgress()
         }
 
         pendingImports.append(contentsOf: imports)
@@ -319,15 +320,19 @@ final class UploadServerController: ObservableObject {
             await self.processPendingImports(store: store)
             guard self.importTask == thisTask else { return }
             self.importTask = nil
-            self.isImportingBooks = false
-            self.importProgress = 0
-            self.importStatus = ""
-            self.currentImportFilename = nil
-            self.completedImportCount = 0
-            self.totalImportCount = 0
+            self.resetImportProgress()
         }
         thisTask = task
         importTask = task
+    }
+
+    private func resetImportProgress() {
+        isImportingBooks = false
+        importProgress = 0
+        importStatus = ""
+        currentImportFilename = nil
+        completedImportCount = 0
+        totalImportCount = 0
     }
 
     private func processPendingImports(store: AppStateStore) async {
@@ -351,7 +356,7 @@ final class UploadServerController: ObservableObject {
                         store: store,
                         existingBookStrategy: pendingImport.existingBookStrategy
                     ) { [weak self] progress in
-                        guard let self else { return }
+                        guard let self, !Task.isCancelled else { return }
                         self.importProgress = self.overallImportProgress(for: progress.fractionCompleted)
                         self.importStatus = progress.message
                     }
@@ -372,6 +377,10 @@ final class UploadServerController: ObservableObject {
                         recentUploads.removeLast(recentUploads.count - Self.maxRecentUploads)
                     }
                 }
+            } catch _ where Task.isCancelled {
+                // Only `stop()` cancels this task. That is not a failure to
+                // surface: `stop()` cleared the upload rows, and a
+                // "CancellationError" alert would only confuse.
             } catch {
                 if case .upload(let uploadID) = pendingImport.source {
                     markUploadFailed(id: uploadID, filename: pendingImport.filename, message: error.localizedDescription)
@@ -382,6 +391,12 @@ final class UploadServerController: ObservableObject {
 
             if case .upload = pendingImport.source {
                 try? FileManager.default.removeItem(at: pendingImport.sourceURL)
+            }
+
+            // `stop()` has already reset the shared progress state, and a newer
+            // task may own it by now; a cancelled task must not touch it.
+            if Task.isCancelled {
+                break
             }
 
             completedImportCount += 1
