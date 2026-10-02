@@ -76,6 +76,33 @@ struct EPUBNavigatorHost: UIViewControllerRepresentable {
         coordinator.detach(from: uiViewController)
     }
 
+    /// Makes `add` on a decoration group replace any decoration with the same
+    /// id instead of stacking a second copy.
+    ///
+    /// Readium 3.8 marks a freshly loaded spread as loaded, waits 0.2 s for
+    /// layout, and only then re-adds every stored decoration. A highlight
+    /// applied inside that gap — the reader's deferred read-aloud highlight
+    /// lands there about half the time after jumping to an unloaded chapter —
+    /// was added twice. Readium's `update` removes only the first match, so the
+    /// previous clip then stayed highlighted next to the current one for the
+    /// rest of the chapter. Fixed upstream after 3.11 (`isSpreadInitialized`);
+    /// drop this once the dependency is past it.
+    static func decorationAddReplacesExistingScript(group: String) -> String {
+        """
+        (() => {
+          if (!window.readium || typeof readium.getDecorations !== 'function') {
+            return;
+          }
+          const group = readium.getDecorations('\(group)');
+          const add = group.add;
+          group.add = (decoration) => {
+            group.remove(decoration.id);
+            add(decoration);
+          };
+        })();
+        """
+    }
+
     final class Coordinator: NSObject, EPUBNavigatorDelegate, UIGestureRecognizerDelegate, WKScriptMessageHandler {
         private enum BoundaryEdge {
             case top
@@ -171,6 +198,13 @@ struct EPUBNavigatorHost: UIViewControllerRepresentable {
             userContentController.addUserScript(
                 WKUserScript(
                     source: audioTapScript(messageName: audioTapMessageName),
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true
+                )
+            )
+            userContentController.addUserScript(
+                WKUserScript(
+                    source: EPUBNavigatorHost.decorationAddReplacesExistingScript(group: mediaOverlayDecorationGroup),
                     injectionTime: .atDocumentEnd,
                     forMainFrameOnly: true
                 )

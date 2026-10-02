@@ -2054,7 +2054,7 @@ struct ReaderView: View {
     }
 }
 
-private let mediaOverlayDecorationGroup = "media-overlay"
+let mediaOverlayDecorationGroup = "media-overlay"
 
 private func javaScriptStringLiteral(_ value: String) -> String {
     let escaped = value
