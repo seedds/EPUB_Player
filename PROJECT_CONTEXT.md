@@ -186,6 +186,11 @@
 - `EPUB Player/Services/ClipLocationMatcher.swift`
   - Resolves a resource/fragment reference to an index in the clip list.
 
+- `EPUB Player/Services/ReadAloudSentenceSelector.swift`
+  - Reads the book's `<ancestor>:has(.<media:active-class>)` CSS rules so the reader can
+    draw the sentence around the spoken word as a second, lighter decoration (Readium CSS
+    blanks the book's own backgrounds, so those rules never render themselves).
+
 - `EPUB Player/Services/DebugLog.swift`
   - Bounded in-app debug log written to `Documents/Cache/debug-log.txt`.
 

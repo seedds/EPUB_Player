@@ -40,6 +40,9 @@ struct ReaderView: View {
     // path string work.
     @State private var readingOrderIndex: [String: Int] = [:]
     @State private var normalizedClipResourceHrefs: [String] = []
+    /// Elements the book's CSS highlights around the playing clip (its
+    /// sentences); see `ReadAloudSentenceSelector`. Empty for most books.
+    @State private var sentenceAncestorSelectors: [String] = []
     @State private var isPlaybackSpeedControlPresented = false
     @State private var isReaderSettingsControlPresented = false
     @State private var customFontFamilies: [CustomFontStore.ImportedFontFamily] = []
@@ -219,6 +222,7 @@ struct ReaderView: View {
             let publication = try await ReadiumBookService.shared.openPublication(for: book)
             let initialLocation = savedLocation()
             let chapterItems = await loadChapterItems(from: publication)
+            sentenceAncestorSelectors = await ReadAloudSentenceSelector.ancestorSelectors(in: publication)
             let preferences = readerPreferences()
             let navigator = try EPUBNavigatorViewController(
                 publication: publication,
@@ -1988,14 +1992,25 @@ struct ReaderView: View {
     /// inconsistent bottoms, so a per-box `border-bottom` underline renders
     /// unevenly (left higher than right). The contiguous background fill does
     /// not have this problem. Other values mirror `defaultTemplates()`.
+    ///
+    /// `.readAloudSentence` is the same fill at a lower alpha, drawn under the
+    /// word for books that highlight the sentence around it.
     private func readerDecorationTemplates() -> [Decoration.Style.Id: HTMLDecorationTemplate] {
         var templates = HTMLDecorationTemplate.defaultTemplates()
+        let padding = UIEdgeInsets(top: 0, left: 1, bottom: 0, right: 1)
         templates[.highlight] = .highlight(
             defaultTint: .yellow,
-            padding: UIEdgeInsets(top: 0, left: 1, bottom: 0, right: 1),
+            padding: padding,
             lineWeight: 0,
             cornerRadius: 0,
             alpha: 0.3
+        )
+        templates[.readAloudSentence] = .highlight(
+            defaultTint: .yellow,
+            padding: padding,
+            lineWeight: 0,
+            cornerRadius: 0,
+            alpha: 0.12
         )
         return templates
     }
@@ -2023,19 +2038,36 @@ struct ReaderView: View {
         DebugLog.shared.log("[highlight] applyCurrentClipDecoration branch=APPLIED res=\(clipResourceHref) fragment=\(String(describing: clip.fragmentID)) clip=\(clipKey)")
         pendingDecorationClipKey = nil
 
-        navigator.apply(
-            decorations: [
+        let tint = ReadAloudColor.uiColor(from: store.readAloudColorRawValue)
+        var decorations: [Decoration] = []
+        if let fragmentID = clip.fragmentID,
+           let sentenceSelector = ReadAloudSentenceSelector.sentenceSelector(
+               ancestors: sentenceAncestorSelectors,
+               fragmentID: fragmentID
+           ) {
+            decorations.append(
                 Decoration(
-                    id: "media-overlay-active",
-                    locator: locator,
-                    style: .highlight(
-                        tint: ReadAloudColor.uiColor(from: store.readAloudColorRawValue),
-                        isActive: true
+                    id: "media-overlay-active-sentence",
+                    locator: Locator(
+                        href: locator.href,
+                        mediaType: .xhtml,
+                        locations: Locator.Locations(otherLocations: ["cssSelector": sentenceSelector])
+                    ),
+                    style: Decoration.Style(
+                        id: .readAloudSentence,
+                        config: Decoration.Style.HighlightConfig(tint: tint)
                     )
-                ),
-            ],
-            in: mediaOverlayDecorationGroup
+                )
+            )
+        }
+        decorations.append(
+            Decoration(
+                id: "media-overlay-active",
+                locator: locator,
+                style: .highlight(tint: tint, isActive: true)
+            )
         )
+        navigator.apply(decorations: decorations, in: mediaOverlayDecorationGroup)
     }
 
     @MainActor
@@ -2055,6 +2087,11 @@ struct ReaderView: View {
 }
 
 let mediaOverlayDecorationGroup = "media-overlay"
+
+extension Decoration.Style.Id {
+    /// The sentence around the playing word; see `ReadAloudSentenceSelector`.
+    static let readAloudSentence: Self = "read-aloud-sentence"
+}
 
 private func javaScriptStringLiteral(_ value: String) -> String {
     let escaped = value
