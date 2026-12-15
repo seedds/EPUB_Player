@@ -49,23 +49,6 @@ enum AppStorage {
         return create ? try ensureDirectory(url) : url
     }
 
-    /// Whether the library directory is present, *without* creating it.
-    ///
-    /// `booksDirectory()` creates the directory on demand, so callers that need
-    /// to distinguish "the library is empty" from "the library directory is
-    /// gone" must ask before touching it. Refresh depends on this: an empty
-    /// scan of a recreated directory would otherwise look like proof that the
-    /// user deleted every book.
-    nonisolated static func booksDirectoryExists() -> Bool {
-        guard let libraryDirectory = try? booksDirectory(create: false) else {
-            return false
-        }
-
-        var isDirectory: ObjCBool = false
-        let exists = FileManager.default.fileExists(atPath: libraryDirectory.path, isDirectory: &isDirectory)
-        return exists && isDirectory.boolValue
-    }
-
     nonisolated static func cacheDirectory() throws -> URL {
         try ensureDirectory(documentsDirectory().appendingPathComponent("Cache", isDirectory: true))
     }

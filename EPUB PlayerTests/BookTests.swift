@@ -13,11 +13,45 @@ final class BookTests: XCTestCase {
         let older = HistoryEntry(resourceHref: "chapter.xhtml", chapterProgress: 0.4, createdAt: Date(timeIntervalSince1970: 1))
         let newer = HistoryEntry(resourceHref: "chapter.xhtml", chapterProgress: 0.405, createdAt: Date(timeIntervalSince1970: 2))
 
-        book.recordHistory(older, isSamePosition: sameHistoryPosition)
-        book.recordHistory(newer, isSamePosition: sameHistoryPosition)
+        book.recordHistory(older)
+        book.recordHistory(newer)
 
         XCTAssertEqual(book.history.count, 1)
         XCTAssertEqual(book.history.first?.id, newer.id)
+    }
+
+    func testRecordHistoryMatchesClipsByResourceFragmentAndTiming() {
+        let book = makeBook()
+        func entry(_ fragment: String, begin: Double = 1, end: Double = 2) -> HistoryEntry {
+            HistoryEntry(textResourceHref: "chapter.xhtml", fragmentID: fragment, clipBegin: begin, clipEnd: end)
+        }
+
+        let newest = entry("a")
+        let otherFragment = entry("b")
+        let otherBegin = entry("b", begin: 1.5)
+        let otherEnd = entry("b", begin: 1.5, end: 3)
+        let otherChapter = HistoryEntry(textResourceHref: "other.xhtml", fragmentID: "b", clipBegin: 1.5, clipEnd: 3)
+        book.recordHistory(entry("a"))
+        book.recordHistory(newest)
+        book.recordHistory(otherFragment)
+        book.recordHistory(otherBegin)
+        book.recordHistory(otherEnd)
+        book.recordHistory(otherChapter)
+
+        XCTAssertEqual(book.history.map(\.id), [otherChapter.id, otherEnd.id, otherBegin.id, otherFragment.id, newest.id])
+    }
+
+    func testRecordHistoryUsesInclusiveProgressToleranceWithinOneResource() {
+        let book = makeBook()
+        let atLimit = HistoryEntry(resourceHref: "one.xhtml", chapterProgress: 0.01)
+        let beyondLimit = HistoryEntry(resourceHref: "one.xhtml", chapterProgress: 0.021)
+        let otherChapter = HistoryEntry(resourceHref: "two.xhtml", chapterProgress: 0.021)
+        book.recordHistory(HistoryEntry(resourceHref: "one.xhtml", chapterProgress: 0))
+        book.recordHistory(atLimit)
+        book.recordHistory(beyondLimit)
+        book.recordHistory(otherChapter)
+
+        XCTAssertEqual(book.history.map(\.id), [otherChapter.id, beyondLimit.id, atLimit.id])
     }
 
     func testRecordHistoryDropsPriorMatchingSameReasonBreadcrumb() {
@@ -26,9 +60,9 @@ final class BookTests: XCTestCase {
         let destination = HistoryEntry(reason: "Played", resourceHref: "other.xhtml", chapterProgress: 0.9)
         let originAgain = HistoryEntry(reason: "Jumped from", resourceHref: "chapter.xhtml", chapterProgress: 0.4)
 
-        book.recordHistory(origin, isSamePosition: sameHistoryPosition, dropPriorMatchingSameReason: true)
-        book.recordHistory(destination, isSamePosition: sameHistoryPosition)
-        book.recordHistory(originAgain, isSamePosition: sameHistoryPosition, dropPriorMatchingSameReason: true)
+        book.recordHistory(origin, dropPriorMatchingSameReason: true)
+        book.recordHistory(destination)
+        book.recordHistory(originAgain, dropPriorMatchingSameReason: true)
 
         // The earlier "Jumped from" for the same origin is removed even though a
         // "Played" entry sits between them; the newest breadcrumb remains.
@@ -40,8 +74,8 @@ final class BookTests: XCTestCase {
         let first = HistoryEntry(reason: "Jumped from", resourceHref: "chapter.xhtml", chapterProgress: 0.4)
         let second = HistoryEntry(reason: "Jumped from", resourceHref: "chapter.xhtml", chapterProgress: 0.8)
 
-        book.recordHistory(first, isSamePosition: sameHistoryPosition, dropPriorMatchingSameReason: true)
-        book.recordHistory(second, isSamePosition: sameHistoryPosition, dropPriorMatchingSameReason: true)
+        book.recordHistory(first, dropPriorMatchingSameReason: true)
+        book.recordHistory(second, dropPriorMatchingSameReason: true)
 
         XCTAssertEqual(book.history.map(\.id), [second.id, first.id])
     }
@@ -52,8 +86,7 @@ final class BookTests: XCTestCase {
         for index in 0..<5 {
             book.recordHistory(
                 HistoryEntry(resourceHref: "chapter\(index).xhtml", chapterProgress: Double(index)),
-                limit: 3,
-                isSamePosition: sameHistoryPosition
+                limit: 3
             )
         }
 
@@ -76,7 +109,7 @@ final class BookTests: XCTestCase {
         XCTAssertTrue(book.bookmarks.isEmpty)
     }
 
-    func testLastPlayedClipMutatorsSetAndClearFields() {
+    func testUpdateLastPlayedClipSetsFields() {
         let book = makeBook()
 
         book.updateLastPlayedClip(
@@ -90,13 +123,6 @@ final class BookTests: XCTestCase {
         XCTAssertEqual(book.lastPlayedFragmentID, "p1")
         XCTAssertEqual(book.lastPlayedClipBegin, 1.2)
         XCTAssertEqual(book.lastPlayedClipEnd, 3.4)
-
-        book.clearLastPlayedClip()
-
-        XCTAssertNil(book.lastPlayedTextResourceHref)
-        XCTAssertNil(book.lastPlayedFragmentID)
-        XCTAssertNil(book.lastPlayedClipBegin)
-        XCTAssertNil(book.lastPlayedClipEnd)
     }
 
     func testRenameStoredFilePreservesCustomTitle() {
@@ -148,18 +174,6 @@ final class BookTests: XCTestCase {
             originalFilename: originalFilename,
             epubFilePath: "Books/\(originalFilename)"
         )
-    }
-
-    private func sameHistoryPosition(_ lhs: HistoryEntry, _ rhs: HistoryEntry) -> Bool {
-        if lhs.textResourceHref != nil || rhs.textResourceHref != nil {
-            return lhs.textResourceHref == rhs.textResourceHref &&
-                lhs.fragmentID == rhs.fragmentID &&
-                lhs.clipBegin == rhs.clipBegin &&
-                lhs.clipEnd == rhs.clipEnd
-        }
-
-        return lhs.resourceHref == rhs.resourceHref &&
-            abs((lhs.chapterProgress ?? 0) - (rhs.chapterProgress ?? 0)) <= 0.01
     }
 
     private func displayTitle(for filename: String) -> String {

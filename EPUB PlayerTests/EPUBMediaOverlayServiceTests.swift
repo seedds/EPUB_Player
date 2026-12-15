@@ -68,7 +68,8 @@ final class EPUBMediaOverlayServiceTests: XCTestCase {
         let jsonURL = tempDocumentsDirectory.appendingPathComponent("overlay.json", isDirectory: false)
         let written = try await EPUBMediaOverlayService.parseAndWrite(at: url, destinationURL: jsonURL)
 
-        let manifest = try XCTUnwrap(written)
+        XCTAssertTrue(written.isComplete)
+        let manifest = try XCTUnwrap(written.manifest)
         XCTAssertEqual(manifest.documents.count, 1)
         // The refines-scoped duration must not overwrite the publication total.
         XCTAssertEqual(manifest.duration, 5.5)
@@ -140,7 +141,8 @@ final class EPUBMediaOverlayServiceTests: XCTestCase {
 
         let jsonURL = tempDocumentsDirectory.appendingPathComponent("spine-order.json", isDirectory: false)
         let written = try await EPUBMediaOverlayService.parseAndWrite(at: url, destinationURL: jsonURL)
-        let manifest = try XCTUnwrap(written)
+        XCTAssertTrue(written.isComplete)
+        let manifest = try XCTUnwrap(written.manifest)
 
         let orderedFragments = manifest.documents.flatMap(\.clips).map(\.fragmentID)
         XCTAssertEqual(

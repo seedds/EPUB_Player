@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import ReadiumShared
 
 /// Validates a book's saved reading positions (resume point, bookmarks, and
 /// history) against freshly (re)imported content.
@@ -34,186 +35,127 @@ nonisolated enum BookPositionValidator {
         var history: [HistoryEntry]
     }
 
-    /// Prunes positions whose resource is no longer present in the new EPUB.
-    ///
-    /// Matching is by filename (last path component) because manifest hrefs are
-    /// OPF-relative while stored hrefs are publication-root-relative; the
-    /// filename is the stable common denominator across both bases.
-    ///
-    /// A record is kept when it has no resource reference at all (nothing to
-    /// invalidate) or when its referenced resource still exists.
+    /// A package move preserves the chapter's path within the package.
+    /// A surviving sibling can have the same filename as a deleted chapter.
     static func validatedAgainstResourceHrefs(
         _ positions: Positions,
-        resourceHrefs: [String]
+        resourceHrefs: [String],
+        packageMove: (from: String, to: String)? = nil
     ) -> Positions {
-        let validFilenames = Set(resourceHrefs.compactMap(resourceFilename(from:)))
+        let paths = Set(resourceHrefs)
 
-        func resourceExists(_ href: String?) -> Bool {
-            guard let filename = href.flatMap(resourceFilename(from:)) else {
-                // No resource reference to check; nothing to invalidate.
-                return true
-            }
-            return validFilenames.contains(filename)
+        func resolve(_ href: String) -> String? {
+            if paths.contains(href) { return href }
+            let path = href.components(separatedBy: "#")[0]
+            let decoded = path.removingPercentEncoding ?? path
+            if paths.contains(decoded) { return decoded }
+            guard let move = packageMove, move.from != move.to, decoded.hasPrefix(move.from) else { return nil }
+            let moved = move.to + decoded.dropFirst(move.from.count)
+            return paths.contains(moved) ? moved : nil
+        }
+
+        func updatedLocator(_ json: String) -> String? {
+            guard var object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                  let href = object["href"] as? String else { return json }
+            guard let path = resolve(href) else { return nil }
+            guard path != href, path != href.removingPercentEncoding,
+                  let url = RelativeURL(path: path) else { return json }
+            object["href"] = url.string
+            guard let data = try? JSONSerialization.data(withJSONObject: object) else { return json }
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        func revalidated<Record: SavedPositionRecord>(_ record: Record) -> Record? {
+            var updated = record
+            updated.textResourceHref = record.textResourceHref.flatMap(resolve)
+            updated.resourceHref = record.resourceHref.flatMap(resolve)
+            updated.locatorJSON = record.locatorJSON.flatMap(updatedLocator)
+            if record.textResourceHref != nil && updated.textResourceHref == nil { return nil }
+            if record.resourceHref != nil && updated.resourceHref == nil && updated.textResourceHref == nil { return nil }
+            return updated
         }
 
         var result = positions
-
-        if let locatorJSON = positions.lastLocatorJSON,
-           !resourceExists(resourceHref(fromLocatorJSON: locatorJSON)) {
-            result.lastLocatorJSON = nil
-        }
-
-        if !resourceExists(positions.lastPlayedTextResourceHref) {
-            result.lastPlayedTextResourceHref = nil
+        result.lastLocatorJSON = positions.lastLocatorJSON.flatMap(updatedLocator)
+        result.lastPlayedTextResourceHref = positions.lastPlayedTextResourceHref.flatMap(resolve)
+        if result.lastPlayedTextResourceHref == nil {
             result.lastPlayedFragmentID = nil
             result.lastPlayedClipBegin = nil
             result.lastPlayedClipEnd = nil
         }
-
-        result.bookmarks = positions.bookmarks.filter {
-            resourceExists($0.textResourceHref ?? $0.resourceHref)
-        }
-        result.history = positions.history.filter {
-            resourceExists($0.textResourceHref ?? $0.resourceHref)
-        }
-
+        result.bookmarks = positions.bookmarks.compactMap(revalidated)
+        result.history = positions.history.compactMap(revalidated)
         return result
     }
 
-    /// Prunes and refreshes clip-based positions against the new clip set.
-    ///
-    /// A clip-bearing record is kept when a new clip exists with the same
-    /// resource and fragment; its `clipBegin`/`clipEnd` are refreshed from the
-    /// matched clip so it points at valid audio times even if timings shifted.
-    /// A clip-bearing record with no match is dropped (the resume point is
-    /// nulled). Records without clip fields are left untouched here.
+    /// Run only after a successful inspection. An empty clip list means the
+    /// replacement is text-only. A saved text locator can still be used.
     static func validatedAgainstClips(
         _ positions: Positions,
         clips: [EPUBMediaOverlayClip]
     ) -> Positions {
-        // Map (resourceFilename, fragmentID) -> matched clip times. When several
-        // clips share a fragment, the first wins (matches selection fallback).
-        var clipByKey: [ClipKey: (clipBegin: Double, clipEnd: Double?)] = [:]
-        for clip in clips {
-            guard let key = clipKey(resourceHref: clip.textResourceHref, fragmentID: clip.fragmentID) else {
-                continue
+        // Word-level narration can have a distinct fragment for every word.
+        // Only group candidates for the positions we actually need to resolve.
+        var savedFragments: Set<String?> = [positions.lastPlayedFragmentID]
+        savedFragments.formUnion(positions.bookmarks.lazy.map(\.fragmentID))
+        savedFragments.formUnion(positions.history.lazy.map(\.fragmentID))
+        let relevantClips = clips.lazy.filter { savedFragments.contains($0.fragmentID) }
+        let candidates = Dictionary(grouping: relevantClips) {
+            ClipKey(href: $0.textResourceHref, fragmentID: $0.fragmentID)
+        }
+
+        func match(href: String, fragmentID: String?, begin: Double, end: Double?) -> EPUBMediaOverlayClip? {
+            let key = ClipKey(href: href, fragmentID: fragmentID)
+            guard let matches = candidates[key] else { return nil }
+            if let exact = matches.first(where: {
+                $0.clipBegin == begin && $0.clipEnd == end
+            }) {
+                return exact
             }
-            if clipByKey[key] == nil {
-                clipByKey[key] = (clip.clipBegin, clip.clipEnd)
+            // Only a named fragment can identify a passage whose timing changed.
+            guard let fragmentID, !fragmentID.isEmpty else { return nil }
+            return matches.first
+        }
+
+        func revalidated<Record: SavedPositionRecord>(_ record: Record) -> Record? {
+            guard let href = record.textResourceHref, let begin = record.clipBegin else { return record }
+            var updated = record
+            if let clip = match(href: href, fragmentID: record.fragmentID, begin: begin, end: record.clipEnd) {
+                updated.clipBegin = clip.clipBegin
+                updated.clipEnd = clip.clipEnd
+            } else {
+                guard let json = record.locatorJSON, (try? Locator(jsonString: json)) != nil else { return nil }
+                updated.textResourceHref = nil
+                updated.fragmentID = nil
+                updated.clipBegin = nil
+                updated.clipEnd = nil
+                updated.clipText = nil
+                updated.clipNumberInChapter = nil
+                updated.clipCountInChapter = nil
             }
+            return updated
         }
 
         var result = positions
-
-        if hasClipFields(
-            textResourceHref: positions.lastPlayedTextResourceHref,
-            clipBegin: positions.lastPlayedClipBegin
-        ) {
-            if let key = clipKey(
-                resourceHref: positions.lastPlayedTextResourceHref,
-                fragmentID: positions.lastPlayedFragmentID
-            ), let match = clipByKey[key] {
-                result.lastPlayedClipBegin = match.clipBegin
-                result.lastPlayedClipEnd = match.clipEnd
-            } else {
+        if let href = positions.lastPlayedTextResourceHref, let begin = positions.lastPlayedClipBegin {
+            let clip = match(
+                href: href, fragmentID: positions.lastPlayedFragmentID, begin: begin, end: positions.lastPlayedClipEnd
+            )
+            if clip == nil {
                 result.lastPlayedTextResourceHref = nil
                 result.lastPlayedFragmentID = nil
-                result.lastPlayedClipBegin = nil
-                result.lastPlayedClipEnd = nil
             }
+            result.lastPlayedClipBegin = clip?.clipBegin
+            result.lastPlayedClipEnd = clip?.clipEnd
         }
-
-        result.bookmarks = positions.bookmarks.compactMap { revalidated($0, against: clipByKey) }
-        result.history = positions.history.compactMap { revalidated($0, against: clipByKey) }
-
+        result.bookmarks = positions.bookmarks.compactMap(revalidated)
+        result.history = positions.history.compactMap(revalidated)
         return result
-    }
-
-    /// Drops every clip-based position. Used when the new file failed to prepare
-    /// or yielded no clips, so no clip reference can be validated.
-    static func droppingClipPositions(_ positions: Positions) -> Positions {
-        var result = positions
-        result.lastPlayedTextResourceHref = nil
-        result.lastPlayedFragmentID = nil
-        result.lastPlayedClipBegin = nil
-        result.lastPlayedClipEnd = nil
-        result.bookmarks = positions.bookmarks.filter { !hasClipFields($0) }
-        result.history = positions.history.filter { !hasClipFields($0) }
-        return result
-    }
-
-    // MARK: - Helpers
-
-    /// Keeps a record without clip fields as-is, refreshes a matched record's
-    /// clip times, and drops a clip-bearing record with no match.
-    private static func revalidated<Record: SavedPositionRecord>(
-        _ record: Record,
-        against clipByKey: [ClipKey: (clipBegin: Double, clipEnd: Double?)]
-    ) -> Record? {
-        guard hasClipFields(record) else {
-            return record
-        }
-        guard let key = clipKey(resourceHref: record.textResourceHref, fragmentID: record.fragmentID),
-              let match = clipByKey[key]
-        else {
-            return nil
-        }
-        var updated = record
-        updated.clipBegin = match.clipBegin
-        updated.clipEnd = match.clipEnd
-        return updated
     }
 
     private struct ClipKey: Hashable {
-        let resourceFilename: String
-        let fragmentID: String
-    }
-
-    private static func clipKey(resourceHref: String?, fragmentID: String?) -> ClipKey? {
-        guard let resourceHref,
-              let filename = resourceFilename(from: resourceHref),
-              let fragmentID, !fragmentID.isEmpty
-        else {
-            return nil
-        }
-        return ClipKey(resourceFilename: filename, fragmentID: fragmentID)
-    }
-
-    private static func hasClipFields(textResourceHref: String?, clipBegin: Double?) -> Bool {
-        textResourceHref != nil && clipBegin != nil
-    }
-
-    private static func hasClipFields(_ record: some SavedPositionRecord) -> Bool {
-        hasClipFields(textResourceHref: record.textResourceHref, clipBegin: record.clipBegin)
-    }
-
-    // Book bridging lives in an extension so the memberwise initializer stays
-    // synthesized.
-
-    /// Extracts the resource href from a Readium locator JSON string. Returns
-    /// `nil` when the JSON can't be parsed, in which case the caller treats the
-    /// resume point as unverifiable-but-kept (no resource to invalidate).
-    private static func resourceHref(fromLocatorJSON json: String) -> String? {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let href = object["href"] as? String
-        else {
-            return nil
-        }
-        return href
-    }
-
-    /// Reduces an href to its decoded, fragment-stripped filename for matching
-    /// across differing href bases.
-    private static func resourceFilename(from href: String) -> String? {
-        let withoutFragment = href.split(separator: "#", maxSplits: 1).first.map(String.init) ?? href
-        let decoded = withoutFragment.removingPercentEncoding ?? withoutFragment
-        let filename = decoded
-            .split(separator: "/")
-            .last
-            .map(String.init) ?? decoded
-        let trimmed = filename.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        let href: String
+        let fragmentID: String?
     }
 }
 

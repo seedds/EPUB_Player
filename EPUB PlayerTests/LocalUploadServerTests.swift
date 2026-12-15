@@ -71,30 +71,46 @@ final class LocalUploadServerTests: XCTestCase {
 
     // MARK: - UploadServerAuthConfig
 
-    func testOpenConfigAlwaysAuthorized() {
-        let config = UploadServerAuthConfig.open
+    func testOpenConfigAlwaysAuthorized() throws {
+        let config = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: false, password: "unused"))
+        XCTAssertFalse(config.requiresPassword)
+        XCTAssertTrue(config.password.isEmpty)
         XCTAssertTrue(config.isAuthorized(token: nil))
         XCTAssertTrue(config.isAuthorized(token: ""))
         XCTAssertTrue(config.isAuthorized(token: "anything"))
     }
 
-    func testProtectedConfigRequiresMatchingToken() {
-        let config = UploadServerAuthConfig.makeProtected(password: "secret")
+    func testProtectedConfigRequiresMatchingToken() throws {
+        let config = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: true, password: " secret "))
+        XCTAssertEqual(config.password, "secret")
         XCTAssertFalse(config.isAuthorized(token: nil),    "nil token must be rejected")
         XCTAssertFalse(config.isAuthorized(token: ""),     "empty token must be rejected")
         XCTAssertFalse(config.isAuthorized(token: "wrong"), "wrong token must be rejected")
         XCTAssertTrue(config.isAuthorized(token: config.sessionToken), "correct token must be accepted")
     }
 
-    func testEachProtectedConfigHasUniqueToken() {
-        let a = UploadServerAuthConfig.makeProtected(password: "pw")
-        let b = UploadServerAuthConfig.makeProtected(password: "pw")
+    func testPasswordHeaderDecodesOnceAndRejectsInvalidEncoding() throws {
+        let config = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: true, password: "書架 %20+"))
+        XCTAssertTrue(config.matchesPasswordHeader("%E6%9B%B8%E6%9E%B6%20%2520%2B"))
+        XCTAssertFalse(config.matchesPasswordHeader("%E6%9B%B8%E6%9E%B6%20%20%2B"))
+        XCTAssertFalse(config.matchesPasswordHeader(nil))
+        let ascii = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: true, password: "secret"))
+        XCTAssertTrue(ascii.matchesPasswordHeader("secret"))
+        XCTAssertFalse(ascii.matchesPasswordHeader("wrong"))
+        let literal = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: true, password: "%ZZ"))
+        XCTAssertFalse(literal.matchesPasswordHeader("%ZZ"))
+        XCTAssertTrue(literal.matchesPasswordHeader("%25ZZ"))
+    }
+
+    func testEachProtectedConfigHasUniqueToken() throws {
+        let a = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: true, password: "pw"))
+        let b = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: true, password: "pw"))
         XCTAssertNotEqual(a.sessionToken, b.sessionToken, "each server start should produce a distinct token")
     }
 
-    func testProtectedConfigDoesNotAcceptTokenFromDifferentConfig() {
-        let a = UploadServerAuthConfig.makeProtected(password: "pw")
-        let b = UploadServerAuthConfig.makeProtected(password: "pw")
+    func testProtectedConfigDoesNotAcceptTokenFromDifferentConfig() throws {
+        let a = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: true, password: "pw"))
+        let b = try XCTUnwrap(UploadServerAuthConfig(requiresPassword: true, password: "pw"))
         XCTAssertFalse(b.isAuthorized(token: a.sessionToken), "token from another server instance must be rejected")
     }
 

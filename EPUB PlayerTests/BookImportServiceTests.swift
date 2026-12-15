@@ -4,6 +4,7 @@
 //
 //
 
+import ReadiumShared
 import XCTest
 @testable import EPUBPlayer
 
@@ -166,24 +167,320 @@ final class BookImportServiceTests: XCTestCase {
         let firstURL = try makeEPUBFile(named: "bm.epub", title: "First")
         let firstImport = try await BookImportService.importBook(from: firstURL, filename: "bm.epub", store: store)
         let original = try XCTUnwrap(firstImport)
-        original.bookmarks = [Bookmark(textResourceHref: "chapter1.xhtml", fragmentID: "p1")]
+        let bookmark = Bookmark(textResourceHref: "chapter1.xhtml", fragmentID: "p1", clipBegin: 0, clipEnd: 3)
+        original.bookmarks = [bookmark]
 
-        // Reimport with content whose OPF cannot be parsed: we cannot know the
-        // manifest, so bookmarks must be preserved rather than pruned to empty.
         let replacementURL = try makeEPUBFileWithMalformedOPF(named: "bm2.epub")
-        let replacedImport = try await BookImportService.importBook(
+        try await BookImportService.importBook(
             from: replacementURL,
             filename: "bm.epub",
             store: store,
             existingBookStrategy: .overwrite
         )
+        await MediaOverlayPreparationCoordinator.shared.ensurePreparedForPlayback(bookID: original.id, store: store)
 
-        let overwritten = try XCTUnwrap(replacedImport)
-        XCTAssertEqual(
-            overwritten.bookmarks.count,
-            1,
-            "A reimport whose OPF failed to parse must not prune bookmarks against an empty manifest"
+        XCTAssertEqual(original.mediaOverlayPreparationState, .failed)
+        XCTAssertTrue(original.pendingClipPositionRevalidation)
+        XCTAssertEqual(original.bookmarks, [bookmark])
+    }
+
+    func testRefreshRebasesOnlyTheSurvivingChapterAfterPackageMove() async throws {
+        func edition(folder: String, chapters: [String]) -> Data {
+            let items = chapters.map {
+                #"<item id="\#($0)" href="\#($0)/ch.xhtml" media-type="application/xhtml+xml"/>"#
+            }.joined()
+            let opf = #"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest>\#(items)</manifest></package>"#
+            let path = "\(folder)/content.opf"
+            let entries = chapters.map {
+                ZIPFixtureEntry(name: "\(folder)/\($0)/ch.xhtml", data: Data("<html/>".utf8))
+            }
+            return ZIPFixtureBuilder.makeEPUB(opfPath: path, entries: entries + [.init(name: path, data: Data(opf.utf8))])
+        }
+
+        let url = tempDirectory.appendingPathComponent("book.epub")
+        try edition(folder: "OEBPS", chapters: ["A", "B"]).write(to: url)
+        let imported = try await BookImportService.importBook(from: url, filename: "book.epub", store: store)
+        let book = try XCTUnwrap(imported)
+        let coordinator = MediaOverlayPreparationCoordinator.shared
+        await coordinator.ensurePreparedForPlayback(bookID: book.id, store: store)
+        let locator = #"{"href":"OEBPS/A/ch.xhtml","type":"application/xhtml+xml"}"#
+        book.lastLocatorJSON = locator
+        book.bookmarks = [
+            Bookmark(locatorJSON: locator, resourceHref: "OEBPS/A/ch.xhtml"),
+            Bookmark(resourceHref: "OEBPS/B/ch.xhtml")
+        ]
+        book.history = [HistoryEntry(locatorJSON: locator, resourceHref: "OEBPS/A/ch.xhtml")]
+        store.persistNow()
+
+        // Files replaced the original before Refresh, so only the saved book knows the old package directory.
+        try edition(folder: "EPUB", chapters: ["B"]).write(to: book.resolvedEPUBFileURL())
+        let reloaded = AppStateStore()
+        try await BookImportService.refreshBooksFromDocuments(store: reloaded)
+        await coordinator.ensurePreparedForPlayback(bookID: book.id, store: reloaded)
+        let updated = try XCTUnwrap(reloaded.book(withID: book.id))
+        XCTAssertNil(updated.lastLocatorJSON)
+        XCTAssertEqual(updated.bookmarks.map(\.resourceHref), ["EPUB/B/ch.xhtml"])
+        XCTAssertTrue(updated.history.isEmpty)
+    }
+
+    func testTextOnlyReplacementKeepsLocatorBackedPositionsAfterReload() async throws {
+        let first = try makeEPUBFile(named: "first.epub", title: "First")
+        let imported = try await BookImportService.importBook(from: first, filename: "book.epub", store: store)
+        let book = try XCTUnwrap(imported)
+        let href = "OEBPS/chapter1.xhtml"
+        let locator = #"{"href":"OEBPS/chapter1.xhtml","type":"application/xhtml+xml","locations":{"progression":0.3}}"#
+        let bookmark = Bookmark(
+            locatorJSON: locator, resourceHref: href, chapterProgress: 0.3, clipText: "Old excerpt",
+            textResourceHref: href, fragmentID: "p1", clipBegin: 0, clipEnd: 3,
+            clipNumberInChapter: 1, clipCountInChapter: 10
         )
+        let history = HistoryEntry(
+            reason: "Paused", locatorJSON: locator, resourceHref: href,
+            textResourceHref: href, fragmentID: "p1", clipBegin: 0, clipEnd: 3
+        )
+        book.bookmarks = [bookmark, Bookmark(
+            locatorJSON: #"{"href":"removed.xhtml","type":"application/xhtml+xml"}"#,
+            resourceHref: "removed.xhtml", textResourceHref: "removed.xhtml", clipBegin: 0
+        )]
+        book.history = [history]
+        book.updateLastPlayedClip(textResourceHref: href, fragmentID: "p1", clipBegin: 0, clipEnd: 3)
+
+        let replacement = try makeEPUBFile(named: "second.epub", title: "Second")
+        try await BookImportService.importBook(
+            from: replacement, filename: "book.epub", store: store, existingBookStrategy: .overwrite
+        )
+        await MediaOverlayPreparationCoordinator.shared.ensurePreparedForPlayback(bookID: book.id, store: store)
+        store.persistNow()
+        let saved = try XCTUnwrap(AppStateStore().book(withID: book.id))
+        XCTAssertEqual(saved.mediaOverlayPreparationState, .ready)
+        XCTAssertFalse(saved.pendingClipPositionRevalidation)
+        XCTAssertNil(saved.lastPlayedClipBegin)
+        XCTAssertEqual(saved.bookmarks, [Bookmark(
+            id: bookmark.id, locatorJSON: locator, resourceHref: href, chapterProgress: 0.3,
+            createdAt: bookmark.createdAt
+        )])
+        XCTAssertEqual(saved.history, [HistoryEntry(
+            id: history.id, reason: "Paused", locatorJSON: locator, resourceHref: href, createdAt: history.createdAt
+        )])
+    }
+
+    private func narratedBook(
+        folder: String = "OEBPS", smil: String?, includeOther: Bool = false, declaredSize: UInt32? = nil
+    ) throws -> URL {
+        let other = includeOther ? """
+            <item id="other" href="other.xhtml" media-type="application/xhtml+xml" media-overlay="other-mo"/>
+            <item id="other-mo" href="other.smil" media-type="application/smil+xml"/>
+        """ : ""
+        let opf = """
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+          <manifest>
+            <item id="ch" href="ch.xhtml" media-type="application/xhtml+xml" media-overlay="mo"/>
+            <item id="mo" href="ch.smil" media-type="application/smil+xml"/>
+            \(other)
+          </manifest>
+          <spine><itemref idref="ch"/></spine>
+        </package>
+        """
+        var entries = [
+            ZIPFixtureEntry(name: "\(folder)/content.opf", data: Data(opf.utf8)),
+            ZIPFixtureEntry(name: "\(folder)/ch.xhtml", data: Data("<html/>".utf8))
+        ]
+        if let smil {
+            entries.append(ZIPFixtureEntry(
+                name: "\(folder)/ch.smil", data: Data(smil.utf8), declaredUncompressedSize: declaredSize
+            ))
+        }
+        if includeOther {
+            let otherSMIL = completeSMIL.replacingOccurrences(of: "ch.xhtml", with: "other.xhtml")
+            entries.append(ZIPFixtureEntry(name: "\(folder)/other.xhtml", data: Data("<html/>".utf8)))
+            entries.append(ZIPFixtureEntry(name: "\(folder)/other.smil", data: Data(otherSMIL.utf8)))
+        }
+        let url = tempDirectory.appendingPathComponent("book.epub")
+        try ZIPFixtureBuilder.makeEPUB(opfPath: "\(folder)/content.opf", entries: entries).write(to: url)
+        return url
+    }
+
+    private let completeSMIL = """
+    <smil><body><par><text src="ch.xhtml#p"/><audio src="a.mp3" clipBegin="2s" clipEnd="5s"/></par></body></smil>
+    """
+
+    private func replaceNarratedBook(
+        folder: String = "OEBPS", smil: String?, includeOther: Bool = false, declaredSize: UInt32? = nil
+    ) async throws -> Book {
+        let url = try narratedBook(folder: folder, smil: smil, includeOther: includeOther, declaredSize: declaredSize)
+        let imported = try await BookImportService.importBook(
+            from: url, filename: "book.epub", store: store, existingBookStrategy: .overwrite
+        )
+        let book = try XCTUnwrap(imported)
+        await MediaOverlayPreparationCoordinator.shared.ensurePreparedForPlayback(bookID: book.id, store: store)
+        store.persistNow()
+        return book
+    }
+
+    func testOversizedOverlayKeepsAnotherChapterPlayableAndValidationPending() async throws {
+        let book = try await replaceNarratedBook(smil: completeSMIL, includeOther: true)
+        book.updateLastPlayedClip(textResourceHref: "OEBPS/ch.xhtml", fragmentID: "p", clipBegin: 2, clipEnd: 5)
+
+        _ = try await replaceNarratedBook(
+            smil: completeSMIL, includeOther: true, declaredSize: UInt32(EPUBArchive.maxEntryBytes + 1)
+        )
+        let saved = try XCTUnwrap(AppStateStore().book(withID: book.id))
+        XCTAssertEqual(saved.mediaOverlayPreparationState, .failed)
+        XCTAssertTrue(saved.pendingClipPositionRevalidation)
+        XCTAssertEqual(saved.lastPlayedFragmentID, "p")
+        XCTAssertEqual(BookAssetCacheService.cachedOverlayClips(for: saved)?.map(\.textResourceHref), ["OEBPS/other.xhtml"])
+    }
+
+    func testBrokenAudioDeclarationKeepsPositionsAndOtherClipsUntilConfirmedTextOnly() async throws {
+        let book = try await replaceNarratedBook(smil: completeSMIL)
+        let href = "OEBPS/ch.xhtml"
+        book.updateLastPlayedClip(textResourceHref: href, fragmentID: "p", clipBegin: 2, clipEnd: 5)
+        let entry = HistoryEntry(textResourceHref: href, fragmentID: "p", clipBegin: 2, clipEnd: 5)
+        book.history = [entry]
+        let mixed = """
+        <smil><body>
+          <par><text src="ch.xhtml#p"/><audio/></par>
+          <par><text src="ch.xhtml#other"/><audio src="a.mp3" clipBegin="5s" clipEnd="8s"/></par>
+        </body></smil>
+        """
+        _ = try await replaceNarratedBook(smil: mixed)
+        let partial = try XCTUnwrap(AppStateStore().book(withID: book.id))
+        XCTAssertEqual(partial.mediaOverlayPreparationState, .failed)
+        XCTAssertTrue(partial.pendingClipPositionRevalidation)
+        XCTAssertEqual(partial.lastPlayedFragmentID, "p")
+        XCTAssertEqual(partial.history, [entry])
+        XCTAssertEqual(BookAssetCacheService.cachedOverlayClips(for: partial)?.map(\.fragmentID), ["other"])
+
+        _ = try await replaceNarratedBook(smil: mixed.replacingOccurrences(of: "<audio/>", with: ""))
+        let complete = try XCTUnwrap(AppStateStore().book(withID: book.id))
+        XCTAssertEqual(complete.mediaOverlayPreparationState, .ready)
+        XCTAssertFalse(complete.pendingClipPositionRevalidation)
+        XCTAssertNil(complete.lastPlayedFragmentID)
+        XCTAssertTrue(complete.history.isEmpty)
+    }
+
+    func testIncompleteOverlaysKeepPositionsUntilMovedChapterCanBeResolved() async throws {
+        let book = try await replaceNarratedBook(smil: completeSMIL)
+        let href = "OEBPS/ch.xhtml"
+        let locator = #"{"href":"OEBPS/ch.xhtml","type":"application/xhtml+xml","locations":{"progression":0.5}}"#
+        let bookmark = Bookmark(locatorJSON: locator, resourceHref: href, textResourceHref: href, fragmentID: "p", clipBegin: 2, clipEnd: 5)
+        let entry = HistoryEntry(textResourceHref: href, fragmentID: "p", clipBegin: 2, clipEnd: 5)
+        book.bookmarks = [bookmark]
+        book.history = [entry]
+        book.lastLocatorJSON = locator
+        book.updateLastPlayedClip(textResourceHref: href, fragmentID: "p", clipBegin: 2, clipEnd: 5)
+
+        let truncated = #"<smil><body><par><text src="ch.xhtml#other"/><audio src="a.mp3"/></par><par>"#
+        for smil in [nil, truncated] {
+            _ = try await replaceNarratedBook(smil: smil)
+            let saved = try XCTUnwrap(AppStateStore().book(withID: book.id))
+            XCTAssertEqual(saved.mediaOverlayPreparationState, .failed)
+            XCTAssertTrue(saved.pendingClipPositionRevalidation)
+            XCTAssertNil(saved.mediaOverlayJSONPath)
+            XCTAssertEqual(saved.lastPlayedFragmentID, "p")
+            XCTAssertEqual(saved.bookmarks, [bookmark])
+            XCTAssertEqual(saved.history, [entry])
+        }
+
+        // One intact document can play, but must not validate a different chapter.
+        _ = try await replaceNarratedBook(smil: nil, includeOther: true)
+        let partial = try XCTUnwrap(AppStateStore().book(withID: book.id))
+        XCTAssertEqual(partial.mediaOverlayPreparationState, .failed)
+        XCTAssertTrue(partial.pendingClipPositionRevalidation)
+        XCTAssertEqual(partial.bookmarks, [bookmark])
+        XCTAssertEqual(BookAssetCacheService.cachedOverlayClips(for: partial)?.map(\.textResourceHref), ["OEBPS/other.xhtml"])
+
+        _ = try await replaceNarratedBook(folder: "EPUB", smil: completeSMIL)
+        let saved = try XCTUnwrap(AppStateStore().book(withID: book.id))
+        XCTAssertFalse(saved.pendingClipPositionRevalidation)
+        let clips = try XCTUnwrap(BookAssetCacheService.cachedOverlayClips(for: saved))
+        let newHref = "EPUB/ch.xhtml"
+        XCTAssertEqual(saved.lastPlayedTextResourceHref, newHref)
+        XCTAssertEqual(saved.bookmarks.first?.textResourceHref, newHref)
+        XCTAssertEqual(saved.history.first?.textResourceHref, newHref)
+        XCTAssertEqual(saved.bookmarks.first?.resourceHref, newHref)
+        for json in [saved.lastLocatorJSON, saved.bookmarks.first?.locatorJSON] {
+            let locator = try XCTUnwrap(Locator(jsonString: XCTUnwrap(json)))
+            XCTAssertEqual(locator.href.string, newHref)
+            XCTAssertEqual(locator.locations.progression, 0.5)
+        }
+        XCTAssertEqual(ClipLocationMatcher.savedPositionIndex(
+            textResourceHref: saved.lastPlayedTextResourceHref, fragmentID: saved.lastPlayedFragmentID,
+            clipBegin: saved.lastPlayedClipBegin, clipEnd: saved.lastPlayedClipEnd,
+            clips: clips, clipResourceHrefs: clips.map(\.textResourceHref), normalize: { $0 }
+        ), 0)
+    }
+
+    func testFailedPreparationPreservesPendingPositionsUntilRefreshRetries() async throws {
+        let url = try narratedBook(smil: completeSMIL)
+        let imported = try await BookImportService.importBook(from: url, filename: "book.epub", store: store)
+        let book = try XCTUnwrap(imported)
+        let coordinator = MediaOverlayPreparationCoordinator.shared
+        await coordinator.cancelAndWaitPreparation(for: book.id)
+
+        // Simulate a pending reimport whose source is temporarily unavailable.
+        let href = "OEBPS/ch.xhtml"
+        let bookmark = Bookmark(textResourceHref: href, fragmentID: "p", clipBegin: 0, clipEnd: 3)
+        let history = HistoryEntry(textResourceHref: href, fragmentID: "p", clipBegin: 0, clipEnd: 3)
+        book.bookmarks = [bookmark]
+        book.history = [history]
+        book.updateLastPlayedClip(textResourceHref: href, fragmentID: "p", clipBegin: 0, clipEnd: 3)
+        book.mediaOverlayPreparationState = .pending
+        book.pendingClipPositionRevalidation = true
+        let source = try book.resolvedEPUBFileURL()
+        let moved = tempDirectory.appendingPathComponent("moved.epub")
+        try FileManager.default.moveItem(at: source, to: moved)
+        await coordinator.ensurePreparedForPlayback(bookID: book.id, store: store)
+        store.persistNow()
+
+        let reloaded = AppStateStore()
+        let saved = try XCTUnwrap(reloaded.book(withID: book.id))
+        XCTAssertEqual(saved.mediaOverlayPreparationState, .failed)
+        XCTAssertTrue(saved.pendingClipPositionRevalidation)
+        XCTAssertEqual(saved.bookmarks, [bookmark])
+        XCTAssertEqual(saved.history, [history])
+        XCTAssertEqual(saved.lastPlayedClipBegin, 0)
+
+        try FileManager.default.moveItem(at: moved, to: source)
+        try await BookImportService.refreshBooksFromDocuments(store: reloaded)
+        await coordinator.ensurePreparedForPlayback(bookID: saved.id, store: reloaded)
+        reloaded.persistNow()
+        let retried = try XCTUnwrap(AppStateStore().book(withID: saved.id))
+        XCTAssertEqual(retried.mediaOverlayPreparationState, .ready)
+        XCTAssertFalse(retried.pendingClipPositionRevalidation)
+        XCTAssertEqual(retried.bookmarks.first?.id, bookmark.id)
+        XCTAssertEqual(retried.bookmarks.first?.clipBegin, 2)
+        XCTAssertEqual(retried.history.first?.id, history.id)
+        XCTAssertEqual(retried.history.first?.clipEnd, 5)
+        XCTAssertEqual(retried.lastPlayedClipBegin, 2)
+    }
+
+    func testDeletionClearsOnlyThatBooksCacheEvenWhenSourceIsMissing() throws {
+        func seedBook(_ name: String) throws -> (book: Book, source: URL, cache: [URL]) {
+            let book = Book(title: name, originalFilename: name, epubFilePath: "Books/" + name)
+            store.addBook(book)
+            let source = try AppStorage.booksDirectory().appendingPathComponent(name)
+            let cache = try [
+                AppStorage.coverImageURL(for: book.id, pathExtension: "png"),
+                AppStorage.mediaOverlayManifestURL(for: book.id),
+                AppStorage.audioCacheFileURL(for: book.id, resourcePath: "chapter.mp3")
+            ]
+            for url in [source] + cache { try Data([1]).write(to: url) }
+            return (book, source, cache)
+        }
+
+        let missing = try seedBook("missing.epub")
+        let other = try seedBook("other.epub")
+        let files = FileManager.default
+        try files.removeItem(at: missing.source)
+        BookImportService.deleteBook(missing.book, store: store)
+        XCTAssertEqual(store.books.map(\.id), [other.book.id])
+        for url in missing.cache { XCTAssertFalse(files.fileExists(atPath: url.path)) }
+        for url in [other.source] + other.cache { XCTAssertTrue(files.fileExists(atPath: url.path)) }
+
+        BookImportService.deleteBook(other.book, store: store)
+        XCTAssertTrue(store.books.isEmpty)
+        for url in [other.source] + other.cache { XCTAssertFalse(files.fileExists(atPath: url.path)) }
     }
 
     // MARK: - Staged-file leak (#11a)
@@ -234,24 +531,44 @@ final class BookImportServiceTests: XCTestCase {
         _ = try await BookImportService.importBook(from: second, filename: "keeper-two.epub", store: store)
         XCTAssertEqual(store.books.count, 2)
 
-        // Remove the whole directory: the next booksDirectory() call recreates
-        // it empty, so the scan succeeds and returns nothing.
-        try FileManager.default.removeItem(at: try AppStorage.booksDirectory())
+        let ids = store.books.map(\.id)
+        let bookmark = Bookmark(resourceHref: "chapter1.xhtml")
+        store.books[0].bookmarks = [bookmark]
+        store.persistNow()
+        let directory = try AppStorage.booksDirectory()
+        try FileManager.default.moveItem(at: directory, to: tempDirectory.appendingPathComponent("moved"))
 
-        do {
-            _ = try await BookImportService.refreshBooksFromDocuments(store: store)
-            XCTFail("Refresh must refuse to wipe a non-empty library it cannot verify")
-        } catch let error as BookImportError {
-            guard case .libraryFilesUnavailable = error else {
-                return XCTFail("Wrong error: \(error)")
+        func checkRefresh() async throws {
+            do {
+                try await BookImportService.refreshBooksFromDocuments(store: store)
+                XCTFail("Refresh must refuse to wipe a non-empty library it cannot verify")
+            } catch BookImportError.libraryFilesUnavailable {
+                // Expected on every attempt until the directory returns.
             }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+            XCTAssertEqual(store.books.map(\.id), ids)
+            let saved = AppStateStore()
+            XCTAssertEqual(saved.books.map(\.id), ids)
+            XCTAssertEqual(saved.books.first?.bookmarks, [bookmark])
         }
 
-        XCTAssertEqual(
-            store.books.count,
-            2,
-            "Refresh destroyed the library when the books directory vanished"
-        )
+        try await checkRefresh()
+        let broken = tempDirectory.appendingPathComponent("broken.epub")
+        try Data("truncated".utf8).write(to: broken)
+        do {
+            try await BookImportService.importBook(from: broken, filename: "broken.epub", store: store)
+            XCTFail("Import must not recreate a missing library")
+        } catch BookImportError.libraryFilesUnavailable {
+            // Even a failed import must leave the directory absent.
+        }
+        try await checkRefresh()
+    }
+
+    func testRefreshBeforeFirstImportLeavesBooksDirectoryAbsent() async throws {
+        let directory = try AppStorage.booksDirectory(create: false)
+        let refreshed = try await BookImportService.refreshBooksFromDocuments(store: store)
+        XCTAssertTrue(refreshed.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
     /// Resolving a book's file URL — opening it, restoring its cover, listing
@@ -262,10 +579,11 @@ final class BookImportServiceTests: XCTestCase {
         let url = try makeEPUBFile(named: "keeper.epub", title: "Keeper")
         let imported = try await BookImportService.importBook(from: url, filename: "keeper.epub", store: store)
         let book = try XCTUnwrap(imported)
-        try FileManager.default.removeItem(at: try AppStorage.booksDirectory())
+        let directory = try AppStorage.booksDirectory()
+        try FileManager.default.removeItem(at: directory)
 
         _ = try book.resolvedEPUBFileURL()
-        XCTAssertFalse(AppStorage.booksDirectoryExists(), "Resolving a book URL recreated the library directory")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path), "Resolving a book URL recreated the library directory")
 
         do {
             _ = try await BookImportService.refreshBooksFromDocuments(store: store)
@@ -650,8 +968,8 @@ final class BookImportServiceTests: XCTestCase {
         let firstImport = try await BookImportService.importBook(from: firstURL, filename: "marks.epub", store: store)
         let original = try XCTUnwrap(firstImport)
         original.bookmarks = [
-            Bookmark(textResourceHref: "chapter1.xhtml", fragmentID: "p1"),
-            Bookmark(textResourceHref: "deleted.xhtml", fragmentID: "p2"),
+            Bookmark(textResourceHref: "OEBPS/chapter1.xhtml", fragmentID: "p1"),
+            Bookmark(textResourceHref: "OEBPS/deleted.xhtml", fragmentID: "p2"),
         ]
 
         let replacementURL = try makeEPUBFile(named: "marks2.epub", title: "Second Edition", extraEntry: "OEBPS/extra.txt")
@@ -664,7 +982,7 @@ final class BookImportServiceTests: XCTestCase {
 
         let overwritten = try XCTUnwrap(replaced)
         XCTAssertEqual(overwritten.bookmarks.count, 1)
-        XCTAssertEqual(overwritten.bookmarks.first?.textResourceHref, "chapter1.xhtml")
+        XCTAssertEqual(overwritten.bookmarks.first?.textResourceHref, "OEBPS/chapter1.xhtml")
     }
 
     func testRefreshBooksFromDocuments() async throws {

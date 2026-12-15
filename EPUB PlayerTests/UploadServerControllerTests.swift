@@ -24,6 +24,17 @@ final class UploadServerControllerTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testRequiredBlankPasswordRefusesServerStart() {
+        let controller = UploadServerController()
+        store.uploadServerRequiresPassword = true
+        for password in ["", "  \t\n"] {
+            store.uploadServerPassword = password
+            controller.start(store: store)
+            XCTAssertEqual(controller.status, .failed("Enter a password before starting the server."))
+            XCTAssertNil(controller.serverURL)
+        }
+    }
+
     /// `stop()` used to cancel the import task without releasing the handle.
     /// `startImportProcessing` treats a non-nil handle as "already running", so
     /// an upload enqueued while the cancelled task was still unwinding was

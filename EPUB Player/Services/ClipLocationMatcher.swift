@@ -14,6 +14,35 @@ nonisolated enum ClipLocationMatcher {
     // the hot location-change path. The `normalize:` seam is kept only for the
     // caller-supplied query href, which is a single string.
 
+    static func playableFragmentIDs(
+        for resourceHref: String,
+        clips: [EPUBMediaOverlayClip],
+        clipResourceHrefs: [String]
+    ) -> [String] {
+        var fragmentIDs: [String] = []
+        var seen = Set<String>()
+        for index in clipResourceHrefs.indices where clipResourceHrefs[index] == resourceHref {
+            guard let id = clips[index].fragmentID, !id.isEmpty, seen.insert(id).inserted else {
+                continue
+            }
+            fragmentIDs.append(id)
+        }
+        return fragmentIDs
+    }
+
+    static func chapterPosition(of clipIndex: Int, clipResourceHrefs: [String]) -> (number: Int, count: Int) {
+        let resourceHref = clipResourceHrefs[clipIndex]
+        var number = 0
+        var count = 0
+        for index in clipResourceHrefs.indices where clipResourceHrefs[index] == resourceHref {
+            count += 1
+            if index == clipIndex {
+                number = count
+            }
+        }
+        return (number, count)
+    }
+
     static func savedPositionIndex(
         textResourceHref: String?,
         fragmentID: String?,
@@ -38,7 +67,9 @@ nonisolated enum ClipLocationMatcher {
             return exactMatch
         }
 
-        return index(ofFragment: fragmentID, inResource: resourceHref, clips: clips, clipResourceHrefs: clipResourceHrefs)
+        // Partial overlays can be played before saved positions are revalidated.
+        // Only a named fragment can identify a passage after a timing change.
+        return exactIndex(resourceHref: resourceHref, fragmentID: fragmentID, clips: clips, clipResourceHrefs: clipResourceHrefs)
     }
 
     static func exactIndex(

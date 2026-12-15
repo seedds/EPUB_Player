@@ -179,6 +179,9 @@ final class MediaOverlayPlaybackController: ObservableObject {
         set { resources.periodicTimeObserver = newValue }
     }
     private var loadedAudioPath: String?
+    // Until a selection's seek completes (possibly on the next Play), the
+    // player's time still describes the previous position.
+    private var pendingClipOffset: Double?
     private var currentBookID: UUID?
     private var currentEPUBURL: URL?
     private var currentBookTitle: String?
@@ -209,7 +212,10 @@ final class MediaOverlayPlaybackController: ObservableObject {
         return clips[currentClipIndex]
     }
 
-    func load(for book: Book, from jsonURL: URL?) async {
+    /// False only when a newer load superseded this one. An unavailable or
+    /// failed load still publishes an empty clip list to the reader.
+    @discardableResult
+    func load(for book: Book, from jsonURL: URL?) async -> Bool {
         loadGeneration += 1
         let generation = loadGeneration
         stop(reason: "load")
@@ -241,7 +247,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
             currentClipIndex = nil
             clearNowPlayingInfo()
             scheduleRefreshJumpAvailability()
-            return
+            return true
         }
 
         do {
@@ -254,7 +260,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
                 }.value
             }
             guard generation == loadGeneration else {
-                return
+                return false
             }
             clips = loadedClips
             currentClipIndex = nil
@@ -263,7 +269,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
             scheduleRefreshJumpAvailability()
         } catch {
             guard generation == loadGeneration else {
-                return
+                return false
             }
             clips = []
             currentClipIndex = nil
@@ -271,6 +277,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
             clearNowPlayingInfo()
             scheduleRefreshJumpAvailability()
         }
+        return true
     }
 
     nonisolated static func resolvedClips(from jsonURL: URL) throws -> [EPUBMediaOverlayClip] {
@@ -346,6 +353,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
         }
         player = nil
         loadedAudioPath = nil
+        pendingClipOffset = nil
         deactivateAudioSession()
         currentTransitionID = nil
         currentClipIndex = clips.isEmpty ? nil : currentClipIndex
@@ -363,6 +371,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
             return
         }
 
+        pendingClipOffset = nil
         let nextIndex = clips.index(after: currentClipIndex)
         guard clips.indices.contains(nextIndex) else {
             player?.pause()
@@ -395,7 +404,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
         }
     }
 
-    func selectClip(at index: Int, autoplay: Bool, reason: String = "directSelect") {
+    func selectClip(at index: Int, autoplay: Bool, reason: String = "directSelect", offset: Double = 0) {
         guard clips.indices.contains(index) else {
             return
         }
@@ -405,6 +414,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
         deactivateAudioSession()
         currentTransitionID = nil
 
+        pendingClipOffset = offset
         currentClipIndex = index
         scheduleRefreshJumpAvailability()
 
@@ -431,19 +441,19 @@ final class MediaOverlayPlaybackController: ObservableObject {
     }
 
     func canJump(by seconds: Double) async -> Bool {
-        await resolvedJumpTargetIndex(by: seconds) != nil
+        await resolvedJumpTarget(by: seconds) != nil
     }
 
     func jump(by seconds: Double, reason: String = "manualJump") async {
         guard let startingClip = currentClip,
-              let targetIndex = await resolvedJumpTargetIndex(by: seconds),
+              let target = await resolvedJumpTarget(by: seconds),
               isCurrentClip(startingClip)
         else {
             scheduleRefreshJumpAvailability()
             return
         }
 
-        selectClip(at: targetIndex, autoplay: state.isPlaying, reason: "jump[\(reason)]")
+        selectClip(at: target.index, autoplay: state.isPlaying, reason: "jump[\(reason)]", offset: target.offset)
     }
 
     /// Starts playback of a media overlay clip with race condition protection.
@@ -510,7 +520,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
                 // task (and the controller), racing the deinit teardown of the
                 // player's time observers and double-freeing an observer token.
                 await player.seek(
-                    to: CMTime(seconds: clip.clipBegin, preferredTimescale: 600),
+                    to: CMTime(seconds: clip.clipBegin + (self.pendingClipOffset ?? 0), preferredTimescale: 600),
                     toleranceBefore: .zero,
                     toleranceAfter: .zero
                 )
@@ -520,6 +530,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
                     return
                 }
 
+                self.pendingClipOffset = nil
                 self.addObservers(for: clip, transitionID: transitionID)
                 player.play()
                 self.state = .playing
@@ -551,7 +562,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
     private func applyPreparedPlayer(audioURL: URL, for clip: EPUBMediaOverlayClip) -> AVPlayer {
         if let player,
            loadedAudioPath == clip.audioPath,
-           player.currentItem != nil {
+           let item = player.currentItem, item.status != .failed {
             return player
         }
 
@@ -631,7 +642,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
         canJumpForward = forward
     }
 
-    private func resolvedJumpTargetIndex(by seconds: Double) async -> Int? {
+    private func resolvedJumpTarget(by seconds: Double) async -> (index: Int, offset: Double)? {
         guard let currentClipIndex,
               clips.indices.contains(currentClipIndex),
               let currentClip
@@ -646,14 +657,14 @@ final class MediaOverlayPlaybackController: ObservableObject {
             return nil
         }
 
-        guard !timeline.isEmpty,
+        guard let first = timeline.first, let last = timeline.last,
               let currentEntryIndex = timeline.firstIndex(where: { $0.clipIndex == currentClipIndex })
         else {
             return nil
         }
 
         let currentEntry = timeline[currentEntryIndex]
-        let totalDuration = timeline.last?.end ?? 0
+        let totalDuration = last.end
         guard totalDuration > 0 else {
             return nil
         }
@@ -672,21 +683,29 @@ final class MediaOverlayPlaybackController: ObservableObject {
             guard currentEntryIndex > 0 || currentOffset > 0 else {
                 return nil
             }
-            return timeline.first?.clipIndex
+            return (first.clipIndex, 0)
         }
 
         if targetPosition >= totalDuration {
             guard currentEntryIndex < timeline.count - 1 else {
                 return nil
             }
-            return timeline.last?.clipIndex
+            return (last.clipIndex, 0)
         }
 
-        return timeline.first(where: { targetPosition >= $0.start && targetPosition < $0.end })?.clipIndex
-            ?? timeline.last?.clipIndex
+        // A forward skip inside a long clip must advance instead of restarting
+        // it. Rewinds and jumps to another clip still start at a sentence boundary.
+        if seconds > 0, targetPosition < currentEntry.end {
+            return (currentClipIndex, currentOffset + seconds)
+        }
+        let target = timeline.first { targetPosition >= $0.start && targetPosition < $0.end }
+        return (target?.clipIndex ?? last.clipIndex, 0)
     }
 
     private func currentOffsetWithinCurrentClip() async -> Double {
+        if let pendingClipOffset {
+            return pendingClipOffset
+        }
         guard let currentClipIndex,
               clips.indices.contains(currentClipIndex),
               let currentClip = currentClip
@@ -890,7 +909,7 @@ final class MediaOverlayPlaybackController: ObservableObject {
                 }
             }
 
-            itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
                 guard observedItem.status == .failed else {
                     return
                 }
@@ -1381,6 +1400,7 @@ extension MediaOverlayPlaybackController {
     /// The player's current rate. Non-zero means audio is actually running,
     /// regardless of what `state` reports.
     var test_playerRate: Float { player?.rate ?? 0 }
+    var test_currentItem: AVPlayerItem? { player?.currentItem }
 
     /// Awaits the in-flight start transition so tests can assert on its
     /// outcome without polling.

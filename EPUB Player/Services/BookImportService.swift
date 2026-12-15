@@ -52,6 +52,7 @@ enum BookImportService {
         /// Content-document hrefs from the new EPUB manifest, used to validate
         /// saved positions on reimport.
         let resourceHrefs: [String]
+        let packageDirectoryPrefix: String?
         /// A new cover written under a temporary staging name during prepare, or
         /// nil when the EPUB has no cover. Promoted to the canonical name at
         /// commit so a failed overwrite cannot destroy the existing cover.
@@ -94,10 +95,14 @@ enum BookImportService {
         let existingBookSnapshot = existingBook.map(snapshot(for:))
 
         let bookID = existingBook?.id ?? UUID()
+        // Staging may create Books only for an empty library. Otherwise a
+        // failed import could turn a missing folder into an authoritative empty scan.
+        let createLibrary = store.books.isEmpty
         let prepareTask = Task.detached(priority: .userInitiated) {
             try await prepareImport(
                 from: sourceURL,
                 filename: filename,
+                createLibrary: createLibrary,
                 existingBook: existingBookSnapshot,
                 existingBookStrategy: existingBookStrategy,
                 bookID: bookID,
@@ -160,12 +165,6 @@ enum BookImportService {
         store: AppStateStore,
         progressHandler: (@MainActor @Sendable (OperationProgress) -> Void)? = nil
     ) async throws -> [Book] {
-        // Sample this before anything else: nearly every AppStorage accessor
-        // creates the directory it returns, so after the first such call the
-        // difference between "the library directory is gone" and "the library
-        // is empty" is no longer observable.
-        let libraryDirectoryExisted = AppStorage.booksDirectoryExists()
-
         await reportProgress(
             OperationProgress(fractionCompleted: 0.02, message: "Scanning EPUB files..."),
             using: progressHandler
@@ -181,7 +180,6 @@ enum BookImportService {
         let epubURLs = try await refreshSourceEPUBURLs(
             existingBooks: existingBooks,
             fileManager: fileManager,
-            libraryDirectoryExisted: libraryDirectoryExisted,
             progressHandler: progressHandler
         )
 
@@ -381,12 +379,14 @@ enum BookImportService {
     static func deleteBook(_ book: Book, store: AppStateStore) {
         MediaOverlayPreparationCoordinator.shared.cancelPreparation(for: book.id)
         do {
-            if let epubURL = try? book.resolvedEPUBFileURL() {
-                try FileManager.default.removeItem(at: epubURL)
-            }
+            try FileManager.default.removeItem(at: book.resolvedEPUBFileURL())
+        } catch {
+            DebugLog.shared.log("BookImportService: failed to remove \(book.originalFilename): \(error)")
+        }
+        do {
             try BookAssetCacheService.removeAllCachedAssets(for: book.id)
         } catch {
-            DebugLog.shared.log("BookImportService: failed to remove files for \(book.originalFilename): \(error)")
+            DebugLog.shared.log("BookImportService: failed to remove cache for \(book.originalFilename): \(error)")
         }
         store.removeBook(id: book.id)
     }
@@ -479,7 +479,7 @@ enum BookImportService {
             // ones that still resolve against the new content. Resource-href
             // validation runs now (manifest hrefs are known); clip validation is
             // deferred until the new media overlays finish preparing.
-            applyResourceHrefValidatedPositions(to: existingBook, resourceHrefs: preparedImport.resourceHrefs)
+            applyResourceHrefValidatedPositions(to: existingBook, from: preparedImport)
             existingBook.pendingClipPositionRevalidation = bookHasClipPositions(existingBook)
             return existingBook
         }
@@ -496,24 +496,28 @@ enum BookImportService {
             sourceFileModifiedAt: preparedImport.fingerprint.modifiedAt,
             contentGeneration: preparedImport.contentGeneration
         )
+        newBook.packageDirectoryPrefix = preparedImport.packageDirectoryPrefix
         store.addBook(newBook)
         return newBook
     }
 
     @MainActor
-    private static func applyResourceHrefValidatedPositions(to book: Book, resourceHrefs: [String]) {
+    private static func applyResourceHrefValidatedPositions(to book: Book, from preparedImport: PreparedBookImport) {
         // No resource hrefs means the manifest couldn't be read (e.g. a
         // malformed OPF). Validating against an empty set would wrongly prune
         // every position, so keep them all rather than trust an unknown
         // structure.
-        guard !resourceHrefs.isEmpty else {
+        guard !preparedImport.resourceHrefs.isEmpty, let prefix = preparedImport.packageDirectoryPrefix else {
             return
         }
 
-        let positions = BookPositionValidator.Positions(book)
+        // Files may have replaced the EPUB before refresh, so the old OPF
+        // directory must come from the same saved book as the positions.
+        let move = book.packageDirectoryPrefix.map { (from: $0, to: prefix) }
         BookPositionValidator
-            .validatedAgainstResourceHrefs(positions, resourceHrefs: resourceHrefs)
+            .validatedAgainstResourceHrefs(.init(book), resourceHrefs: preparedImport.resourceHrefs, packageMove: move)
             .apply(to: book)
+        book.packageDirectoryPrefix = prefix
     }
 
     /// True when the book has any clip-based position (resume point, bookmark, or
@@ -535,14 +539,20 @@ enum BookImportService {
     nonisolated private static func prepareImport(
         from sourceURL: URL,
         filename: String,
+        createLibrary: Bool,
         existingBook: ExistingBookSnapshot?,
         existingBookStrategy: ExistingBookStrategy,
         bookID: UUID,
         progressHandler: (@MainActor @Sendable (OperationProgress) -> Void)? = nil
     ) async throws -> PreparedBookImport? {
+        let libraryDirectory = try AppStorage.booksDirectory(create: createLibrary)
+        guard createLibrary || FileManager.default.fileExists(atPath: libraryDirectory.path) else {
+            throw BookImportError.libraryFilesUnavailable
+        }
         let stagedLibraryFile = try await stageSourceFileInLibrary(
             from: sourceURL,
             filename: filename,
+            libraryDirectory: libraryDirectory,
             progressHandler: progressHandler
         )
 
@@ -633,6 +643,11 @@ enum BookImportService {
             fingerprint: fingerprint,
             contentGeneration: UUID(),
             resourceHrefs: contentResourceHrefs(from: package),
+            packageDirectoryPrefix: package.map { package in
+                let directory = package.packageURL.deletingLastPathComponent()
+                return AppStorage.relativePath(from: directory.path, under: EPUBMetadataService.virtualRootURL.path)
+                    .map { $0 + "/" } ?? ""
+            },
             stagedCoverFilename: stagedCoverFilename
         )
     }
@@ -659,19 +674,26 @@ enum BookImportService {
         guard let package else {
             return []
         }
+        let root = EPUBMetadataService.virtualRootURL
+        let directory = package.packageURL.deletingLastPathComponent()
         return package.manifestItems.compactMap { item in
             let mediaType = item.mediaType?.lowercased()
             let isContentDocument = mediaType == "application/xhtml+xml"
                 || mediaType == "text/html"
                 || item.href.lowercased().hasSuffix(".xhtml")
                 || item.href.lowercased().hasSuffix(".html")
-            return isContentDocument ? item.href : nil
+            guard isContentDocument,
+                  let url = EPUBMetadataService.resolvedURL(for: item.href, relativeTo: directory, root: root)
+            else { return nil }
+            // Use the same decoded, publication-relative paths as the SMIL parser.
+            return AppStorage.relativePath(from: url.path, under: root.path)
         }
     }
 
     nonisolated private static func stageSourceFileInLibrary(
         from sourceURL: URL,
         filename: String,
+        libraryDirectory: URL,
         progressHandler: (@MainActor @Sendable (OperationProgress) -> Void)? = nil
     ) async throws -> StagedLibraryFile {
         let hasAccess = sourceURL.startAccessingSecurityScopedResource()
@@ -682,7 +704,6 @@ enum BookImportService {
         }
 
         let fileManager = FileManager.default
-        let libraryDirectory = try AppStorage.booksDirectory()
         let destinationURL = libraryDirectory.appendingPathComponent(filename, isDirectory: false)
         let stagedURL = libraryDirectory.appendingPathComponent(
             "\(stagedImportPrefix)\(UUID().uuidString)-\(filename)",
@@ -729,7 +750,7 @@ enum BookImportService {
         // renames a Files-app drop whose original name would be an invalid
         // stored path. finalizeStagedLibraryFile is a no-op when the source is
         // already at the sanitised destination.
-        let destinationURL = try AppStorage.booksDirectory()
+        let destinationURL = try AppStorage.booksDirectory(create: false)
             .appendingPathComponent(filename, isDirectory: false)
         return try await preparedBookImport(
             validating: sourceURL,
@@ -838,27 +859,14 @@ enum BookImportService {
     private static func refreshSourceEPUBURLs(
         existingBooks: [Book],
         fileManager: FileManager,
-        libraryDirectoryExisted: Bool,
         progressHandler: (@MainActor @Sendable (OperationProgress) -> Void)?
     ) async throws -> [URL] {
         do {
-            let scannedURLs = try scannedLibraryEPUBURLs(fileManager: fileManager)
-
-            // A non-empty scan is authoritative, and so is an empty one when
-            // the directory was really there — that is an ordinary "user
-            // deleted their books" refresh.
-            if !scannedURLs.isEmpty || existingBooks.isEmpty || libraryDirectoryExisted {
-                return scannedURLs
-            }
-
-            // The directory was missing and we still hold book records. The
-            // library was not deleted through the app; something removed or
-            // made the directory unavailable (a Files-app move, a restore, a
-            // data-protection eviction). Pruning here is unrecoverable, so
-            // refuse instead.
-            throw BookImportError.libraryFilesUnavailable
-        } catch let error as BookImportError {
-            throw error
+            // Only an existing directory can yield an authoritative empty scan.
+            return try scannedLibraryEPUBURLs(fileManager: fileManager)
+        } catch CocoaError.fileReadNoSuchFile where existingBooks.isEmpty {
+            // Before the first import there may be no Books directory yet.
+            return []
         } catch {
             guard !existingBooks.isEmpty else {
                 throw error
@@ -922,7 +930,7 @@ enum BookImportService {
     }
 
     nonisolated private static func scannedLibraryEPUBURLs(fileManager: FileManager) throws -> [URL] {
-        let libraryDirectory = try AppStorage.booksDirectory()
+        let libraryDirectory = try AppStorage.booksDirectory(create: false)
         return try fileManager.contentsOfDirectory(
             at: libraryDirectory,
             includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
@@ -1005,7 +1013,7 @@ enum BookImportService {
     /// Deletes dot-prefixed `.import-*` staging files orphaned in the library by
     /// an import that was cancelled or crashed between staging and commit.
     nonisolated static func removeStalePartialImports() {
-        guard let libraryDirectory = try? AppStorage.booksDirectory() else {
+        guard let libraryDirectory = try? AppStorage.booksDirectory(create: false) else {
             return
         }
         AppStorage.sweepStagingFiles(

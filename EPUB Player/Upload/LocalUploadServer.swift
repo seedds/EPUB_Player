@@ -47,11 +47,20 @@ struct UploadServerAuthConfig {
     // this server instance.  Cleared implicitly when the server stops.
     let sessionToken: String
 
-    static let open = UploadServerAuthConfig(requiresPassword: false, password: "", sessionToken: "")
+    init?(requiresPassword: Bool, password: String) {
+        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !requiresPassword || !trimmed.isEmpty else { return nil }
 
-    static func makeProtected(password: String) -> UploadServerAuthConfig {
-        let token = UUID().uuidString + UUID().uuidString
-        return UploadServerAuthConfig(requiresPassword: true, password: password, sessionToken: token)
+        self.requiresPassword = requiresPassword
+        self.password = requiresPassword ? trimmed : ""
+        sessionToken = requiresPassword ? UUID().uuidString + UUID().uuidString : ""
+    }
+
+    // The bundled page percent-encodes the password so the HTTP header is
+    // ASCII even for non-Latin text. Decode once, including literal '%' signs.
+    func matchesPasswordHeader(_ header: String?) -> Bool {
+        guard let provided = header?.removingPercentEncoding else { return false }
+        return constantTimeEquals(provided, password)
     }
 
     // Pure function so it is easily unit-tested without spinning up a server.
@@ -89,7 +98,7 @@ final class LocalUploadServer {
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: HTTPUploadConnection] = [:]
 
-    init(port: UInt16, authConfig: UploadServerAuthConfig = .open) {
+    init(port: UInt16, authConfig: UploadServerAuthConfig) {
         self.port = port
         self.authConfig = authConfig
         queue.setSpecific(key: queueKey, value: ())
@@ -594,8 +603,7 @@ private final class HTTPUploadConnection {
             return
         }
 
-        let provided = headers["x-epubplayer-password"] ?? ""
-        guard constantTimeEquals(provided, authConfig.password) else {
+        guard authConfig.matchesPasswordHeader(headers["x-epubplayer-password"]) else {
             finishWithHTTP(status: 401, body: "Incorrect password")
             return
         }
@@ -1035,7 +1043,7 @@ private final class HTTPUploadConnection {
               try {
                 const response = await fetch('/api/auth', {
                   method: 'POST',
-                  headers: { 'X-EPUBPlayer-Password': password }
+                  headers: { 'X-EPUBPlayer-Password': encodeURIComponent(password) }
                 });
                 if (response.ok) {
                   const payload = await response.json();

@@ -184,11 +184,13 @@ final class MediaOverlayPlaybackControllerTests: XCTestCase {
         }
         await fulfillment(of: [oldLoadStarted], timeout: 5)
 
-        await controller.load(for: book, from: URL(fileURLWithPath: "/tmp/new.json"))
+        let accepted = await controller.load(for: book, from: URL(fileURLWithPath: "/tmp/new.json"))
+        XCTAssertTrue(accepted)
         XCTAssertEqual(controller.clips, [newClip])
 
         releaseOldLoad.fulfill()
-        await oldLoad.value
+        let stale = await oldLoad.value
+        XCTAssertFalse(stale)
 
         XCTAssertEqual(controller.clips, [newClip], "A stale load must not overwrite the newest manifest")
     }
@@ -385,6 +387,97 @@ final class MediaOverlayPlaybackControllerTests: XCTestCase {
             .failed("corrupt audio"),
             "A failed player item must move the controller to .failed, not stay .playing"
         )
+    }
+
+    func testForwardSkipSeeksInsidePlayingClipAndReusesHealthyItem() async throws {
+        let url = try AudioFixture.makeSilentFile(seconds: 45)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clip = makeTimedClip(audioPath: "a.caf", fragmentID: "a", clipBegin: 5, clipEnd: 40)
+        controller.configureForTesting(clips: [clip]) { _ in url }
+        controller.selectClip(at: 0, autoplay: true)
+        try await waitUntil(timeout: 5) { (self.controller.test_currentItem?.currentTime().seconds ?? 0) > 5.1 }
+        let item = try XCTUnwrap(controller.test_currentItem)
+        let before = item.currentTime().seconds
+        await controller.jump(by: 15)
+        await controller.test_awaitStartTask()
+        XCTAssertTrue(controller.test_currentItem === item)
+        XCTAssertEqual(item.currentTime().seconds, before + 15, accuracy: 0.5)
+        XCTAssertTrue(controller.state.isPlaying)
+    }
+
+    func testPausedSkipsAccumulateAndResetAtClipBoundaries() async throws {
+        let url = try AudioFixture.makeSilentFile(seconds: 55)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clips = [
+            makeTimedClip(audioPath: "a.caf", fragmentID: "a", clipBegin: 5, clipEnd: 40),
+            makeTimedClip(audioPath: "a.caf", fragmentID: "b", clipBegin: 40, clipEnd: 55)
+        ]
+        controller.configureForTesting(clips: clips) { _ in url }
+        controller.selectClip(at: 0, autoplay: false)
+        await controller.jump(by: 15)
+        await controller.jump(by: 15)
+        XCTAssertEqual(controller.state, .paused)
+        XCTAssertNil(controller.test_currentItem)
+        controller.play()
+        await controller.test_awaitStartTask()
+        let item = try XCTUnwrap(controller.test_currentItem)
+        XCTAssertEqual(item.currentTime().seconds, 35, accuracy: 0.5)
+
+        controller.pause()
+        await controller.jump(by: 15)
+        XCTAssertEqual(controller.currentClipIndex, 1)
+        XCTAssertEqual(controller.state, .paused)
+        controller.play()
+        await controller.test_awaitStartTask()
+        XCTAssertEqual(item.currentTime().seconds, 40, accuracy: 0.5)
+    }
+
+    func testRetryReplacesFailedItemWhenAudioIsRestored() async throws {
+        let root = try TestDocumentsDirectory.activate()
+        defer { TestDocumentsDirectory.deactivate(rootURL: root) }
+        let book = Book(title: "Test", originalFilename: "book.epub", epubFilePath: "Books/book.epub")
+        let clip = makeTimedClip(audioPath: "a.caf", fragmentID: "a", clipBegin: 0, clipEnd: 5)
+        let manifest = EPUBMediaOverlayManifest(documents: [.init(clips: [clip])])
+        let manifestURL = try AppStorage.mediaOverlayManifestURL(for: book.id)
+        try JSONEncoder().encode(manifest).write(to: manifestURL)
+
+        let url = try AudioFixture.makeSilentFile(seconds: 5)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = try Data(contentsOf: url)
+        let epub = ZIPFixtureBuilder.makeEPUB(entries: [.init(name: clip.audioPath, data: bytes)])
+        try epub.write(to: AppStorage.booksDirectory().appendingPathComponent("book.epub"))
+        let cache = try AppStorage.audioCacheFileURL(for: book.id, resourcePath: clip.audioPath)
+        try bytes.prefix(10).write(to: cache)
+
+        await controller.load(for: book, from: manifestURL)
+        controller.selectClip(at: 0, autoplay: true)
+        try await waitUntil(timeout: 5) {
+            if case .failed = self.controller.state { return true }
+            return false
+        }
+        let failed = try XCTUnwrap(controller.test_currentItem)
+        XCTAssertEqual(failed.status, .failed)
+
+        // Retrying the same bad bytes must settle in failure again.
+        controller.play()
+        try await waitUntil(timeout: 5) {
+            guard let item = self.controller.test_currentItem, item !== failed,
+                  item.status == .failed, case .failed = self.controller.state else { return false }
+            return true
+        }
+        let failedRetry = try XCTUnwrap(controller.test_currentItem)
+
+        // The next explicit Play re-extracts the good bytes at the same URL.
+        try FileManager.default.removeItem(at: cache)
+        controller.play()
+        try await waitUntil(timeout: 5) {
+            (self.controller.test_currentItem?.currentTime().seconds ?? 0) > 0.1
+        }
+        let replacement = try XCTUnwrap(controller.test_currentItem)
+        XCTAssertFalse(replacement === failedRetry)
+        XCTAssertEqual(replacement.status, .readyToPlay)
+        XCTAssertEqual(try Data(contentsOf: cache), bytes)
+        XCTAssertTrue(controller.state.isPlaying)
     }
 
     /// Returning from background past the threshold while paused must rewind to

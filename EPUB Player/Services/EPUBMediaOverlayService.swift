@@ -55,13 +55,13 @@ nonisolated struct EPUBMediaOverlayClip: Codable, Equatable {
 }
 
 enum EPUBMediaOverlayService {
-    /// Parses the EPUB's media overlays and writes the manifest JSON to
-    /// `destinationURL`. Returns nil when the book has no usable overlays.
+    /// A partial manifest can play intact documents, but cannot establish
+    /// that a saved position in another document has disappeared.
     nonisolated static func parseAndWrite(
         at epubURL: URL,
         destinationURL: URL,
         progressHandler: ((OperationProgress) -> Void)? = nil
-    ) async throws -> EPUBMediaOverlayManifest? {
+    ) async throws -> (manifest: EPUBMediaOverlayManifest?, isComplete: Bool) {
         reportProgress(
             OperationProgress(fractionCompleted: 0.05, message: "Opening EPUB..."),
             using: progressHandler
@@ -72,22 +72,20 @@ enum EPUBMediaOverlayService {
             using: progressHandler
         )
         guard let package = try await EPUBMetadataService.packageInfo(in: archive) else {
-            reportProgress(
-                OperationProgress(fractionCompleted: 1, message: "Read-aloud unavailable"),
-                using: progressHandler
-            )
-            return nil
+            // An unreadable package cannot establish that narration was removed.
+            throw EPUBArchiveError.invalidEPUB
         }
         reportProgress(
             OperationProgress(fractionCompleted: 0.25, message: "Scanning media overlays..."),
             using: progressHandler
         )
-        guard let manifest = try await parse(in: archive, package: package, progressHandler: progressHandler), manifest.clipCount > 0 else {
+        let result = try await parse(in: archive, package: package, progressHandler: progressHandler)
+        guard let manifest = result.manifest else {
             reportProgress(
                 OperationProgress(fractionCompleted: 1, message: "Read-aloud unavailable"),
                 using: progressHandler
             )
-            return nil
+            return result
         }
 
         let encoder = JSONEncoder()
@@ -97,23 +95,21 @@ enum EPUBMediaOverlayService {
         )
         // Cancellation here means the book was deleted mid-parse; writing the
         // manifest would orphan it in the cache directory.
-        guard !Task.isCancelled else {
-            return nil
-        }
+        try Task.checkCancellation()
         let data = try encoder.encode(manifest)
         try data.write(to: destinationURL, options: .atomic)
         reportProgress(
             OperationProgress(fractionCompleted: 1, message: "Read-aloud ready"),
             using: progressHandler
         )
-        return manifest
+        return result
     }
 
     nonisolated private static func parse(
         in archive: EPUBArchive,
         package: EPUBPackageInfo,
         progressHandler: ((OperationProgress) -> Void)? = nil
-    ) async throws -> EPUBMediaOverlayManifest? {
+    ) async throws -> (manifest: EPUBMediaOverlayManifest?, isComplete: Bool) {
         let root = EPUBMetadataService.virtualRootURL
         let packageDirectory = package.packageURL.deletingLastPathComponent()
         var smilItemsById: [String: EPUBPackageInfo.ManifestItem] = [:]
@@ -125,8 +121,11 @@ enum EPUBMediaOverlayService {
 
         var candidates: [(contentItem: EPUBPackageInfo.ManifestItem?, smilItem: EPUBPackageInfo.ManifestItem)] = []
 
+        var isComplete = true
         for item in package.manifestItems {
-            guard let mediaOverlay = item.mediaOverlay, let smilItem = smilItemsById[mediaOverlay] else {
+            guard let mediaOverlay = item.mediaOverlay else { continue }
+            guard let smilItem = smilItemsById[mediaOverlay] else {
+                isComplete = false
                 continue
             }
             candidates.append((item, smilItem))
@@ -167,19 +166,27 @@ enum EPUBMediaOverlayService {
                 for: smilItem.href,
                 relativeTo: packageDirectory,
                 root: root
-            ),
-                  let smilPath = AppStorage.relativePath(from: smilURL.path, under: root.path),
-                  let smilData = try await archive.data(for: smilPath)
+            ), let smilPath = AppStorage.relativePath(from: smilURL.path, under: root.path)
             else {
+                isComplete = false
                 continue
             }
 
-            let clips = SMILParser(rootURL: root, smilURL: smilURL, smilData: smilData).parse()
-            guard !clips.isEmpty else {
-                continue
+            do {
+                guard let data = try await archive.data(for: smilPath) else {
+                    isComplete = false
+                    continue
+                }
+                let result = SMILParser(rootURL: root, smilURL: smilURL, smilData: data).parse()
+                if !result.isComplete { isComplete = false }
+                if !result.clips.isEmpty {
+                    documents.append(EPUBMediaOverlayDocument(clips: result.clips))
+                }
+            } catch EPUBArchiveError.entryTooLarge, EPUBArchiveError.corruptEntry {
+                // Only this document is unreadable. Cancellation and archive-wide
+                // failures still propagate to the preparation coordinator.
+                isComplete = false
             }
-
-            documents.append(EPUBMediaOverlayDocument(clips: clips))
         }
 
         reportProgress(
@@ -187,14 +194,11 @@ enum EPUBMediaOverlayService {
             using: progressHandler
         )
 
-        guard !documents.isEmpty else {
-            return nil
-        }
-
-        return EPUBMediaOverlayManifest(
+        let manifest = documents.isEmpty ? nil : EPUBMediaOverlayManifest(
             duration: package.mediaDuration,
             documents: documents
         )
+        return (manifest, isComplete)
     }
 
     nonisolated private static func isSMIL(_ item: EPUBPackageInfo.ManifestItem) -> Bool {
@@ -308,6 +312,7 @@ nonisolated private final class SMILParser: NSObject, XMLParserDelegate {
     private let smilData: Data
     private var parStack: [ParBuilder] = []
     private var clips: [EPUBMediaOverlayClip] = []
+    private var hasInvalidPair = false
 
     nonisolated init(rootURL: URL, smilURL: URL, smilData: Data) {
         self.rootURL = rootURL
@@ -315,11 +320,11 @@ nonisolated private final class SMILParser: NSObject, XMLParserDelegate {
         self.smilData = smilData
     }
 
-    nonisolated func parse() -> [EPUBMediaOverlayClip] {
+    nonisolated func parse() -> (clips: [EPUBMediaOverlayClip], isComplete: Bool) {
         let parser = makeHardenedXMLParser(data: smilData)
         parser.delegate = self
-        parser.parse()
-        return clips
+        guard parser.parse() else { return ([], false) }
+        return (clips, !hasInvalidPair)
     }
 
     nonisolated func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
@@ -331,7 +336,9 @@ nonisolated private final class SMILParser: NSObject, XMLParserDelegate {
             parStack[parStack.count - 1].textSource = attributeDict["src"]
         case "audio":
             guard !parStack.isEmpty else { return }
-            parStack[parStack.count - 1].audioSource = attributeDict["src"]
+            // nil means a text-only passage. An audio element without a
+            // usable source is a broken pair and must keep validation pending.
+            parStack[parStack.count - 1].audioSource = attributeDict["src"] ?? ""
             parStack[parStack.count - 1].clipBegin = EPUBMediaOverlayTimeParser.seconds(
                 from: attributeDict["clipBegin"] ?? attributeDict["clip-begin"]
             ) ?? 0
@@ -344,7 +351,11 @@ nonisolated private final class SMILParser: NSObject, XMLParserDelegate {
     }
 
     nonisolated func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        guard localName(elementName) == "par", let builder = parStack.popLast(), let clip = makeClip(from: builder) else {
+        guard localName(elementName) == "par", let builder = parStack.popLast(), builder.audioSource != nil else {
+            return
+        }
+        guard let clip = makeClip(from: builder) else {
+            hasInvalidPair = true
             return
         }
         clips.append(clip)
@@ -369,6 +380,7 @@ nonisolated private final class SMILParser: NSObject, XMLParserDelegate {
     }
 
     nonisolated private func resolveReference(_ href: String) -> (resourceHref: String, fragmentID: String?)? {
+        guard href.contains(where: { !$0.isWhitespace }) else { return nil }
         let fragmentID = fragment(from: href)
         let smilDirectory = smilURL.deletingLastPathComponent()
         guard let fileURL = EPUBMetadataService.resolvedURL(

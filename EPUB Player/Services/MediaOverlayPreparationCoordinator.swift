@@ -129,7 +129,7 @@ final class MediaOverlayPreparationCoordinator {
                         progressHandler: progressHandler
                     )
                 }
-                let result = try await withTaskCancellationHandler {
+                let (manifest, isComplete) = try await withTaskCancellationHandler {
                     try await parseTask.value
                 } onCancel: {
                     parseTask.cancel()
@@ -142,7 +142,7 @@ final class MediaOverlayPreparationCoordinator {
                     return
                 }
 
-                if result != nil {
+                if manifest != nil {
                     let finalManifestURL = try AppStorage.mediaOverlayManifestURL(for: bookID)
                     // Move the staged manifest into place instead of reading the
                     // whole file into memory and rewriting it on the main actor.
@@ -154,18 +154,19 @@ final class MediaOverlayPreparationCoordinator {
                     }
                 }
 
-                updatedBook.mediaOverlayJSONPath = result == nil ? nil : try AppStorage.mediaOverlayManifestURL(for: bookID).lastPathComponent
-                updatedBook.mediaOverlayDuration = result?.duration
-                updatedBook.mediaOverlayClipCount = result?.clipCount
-                updatedBook.mediaOverlayPreparationState = .ready
-                updatedBook.mediaOverlayPreparationError = nil
-                if updatedBook.pendingClipPositionRevalidation {
-                    let clips = result?.documents.flatMap(\.clips) ?? []
+                updatedBook.mediaOverlayJSONPath = manifest == nil ? nil : try AppStorage.mediaOverlayManifestURL(for: bookID).lastPathComponent
+                updatedBook.mediaOverlayDuration = manifest?.duration
+                updatedBook.mediaOverlayClipCount = manifest?.clipCount
+                // Refresh retries incomplete inspections. Keep any intact
+                // chapters playable without pruning positions from missing ones.
+                updatedBook.mediaOverlayPreparationState = isComplete ? .ready : .failed
+                updatedBook.mediaOverlayPreparationError = isComplete ? nil : "Some narration files could not be read."
+                if isComplete, updatedBook.pendingClipPositionRevalidation {
+                    let clips = manifest?.documents.flatMap(\.clips) ?? []
                     Self.revalidateClipPositions(for: updatedBook, against: clips)
-                    updatedBook.pendingClipPositionRevalidation = false
                 }
                 self?.publishProgress(
-                    OperationProgress(fractionCompleted: 1, message: "Read-aloud ready"),
+                    OperationProgress(fractionCompleted: 1, message: isComplete ? "Read-aloud ready" : "Read-aloud incomplete"),
                     for: bookID
                 )
             } catch {
@@ -181,12 +182,7 @@ final class MediaOverlayPreparationCoordinator {
                 updatedBook.mediaOverlayClipCount = nil
                 updatedBook.mediaOverlayPreparationState = .failed
                 updatedBook.mediaOverlayPreparationError = error.localizedDescription
-                if updatedBook.pendingClipPositionRevalidation {
-                    // Preparation failed, so there are no clips to validate
-                    // against; drop the dangling clip-based positions.
-                    Self.revalidateClipPositions(for: updatedBook, against: [])
-                    updatedBook.pendingClipPositionRevalidation = false
-                }
+                // Leave saved positions pending until a retry can inspect the book.
                 self?.publishProgress(
                     OperationProgress(fractionCompleted: 1, message: "Read-aloud unavailable"),
                     for: bookID
@@ -197,16 +193,9 @@ final class MediaOverlayPreparationCoordinator {
         tasks[bookID] = task
     }
 
-    /// Validates a book's clip-based positions against the freshly prepared clip
-    /// set, refreshing or pruning each. An empty clip list drops them all (used
-    /// when preparation failed or produced no clips).
-    @MainActor
     private static func revalidateClipPositions(for book: Book, against clips: [EPUBMediaOverlayClip]) {
-        let positions = BookPositionValidator.Positions(book)
-        let validated = clips.isEmpty
-            ? BookPositionValidator.droppingClipPositions(positions)
-            : BookPositionValidator.validatedAgainstClips(positions, clips: clips)
-        validated.apply(to: book)
+        BookPositionValidator.validatedAgainstClips(.init(book), clips: clips).apply(to: book)
+        book.pendingClipPositionRevalidation = false
     }
 
     func cancelPreparation(for bookID: UUID) {
@@ -290,7 +279,6 @@ final class MediaOverlayPreparationCoordinator {
         }
 
         Self.revalidateClipPositions(for: book, against: clips)
-        book.pendingClipPositionRevalidation = false
         return true
     }
 

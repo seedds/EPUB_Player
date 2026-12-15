@@ -7,6 +7,25 @@ import XCTest
 @testable import EPUBPlayer
 
 final class ClipLocationMatcherTests: XCTestCase {
+    func testChapterLookupDeduplicatesFragmentsButCountsEveryClip() {
+        let clips = [
+            clip(resource: "Text/Part%201.xhtml", fragmentID: "b"),
+            clip(resource: "Text/other.xhtml", fragmentID: "a"),
+            clip(resource: "Text/Part 1.xhtml", fragmentID: nil),
+            clip(resource: "Text/Part 1.xhtml", fragmentID: "b"),
+            clip(resource: "Text/Part 1.xhtml", fragmentID: ""),
+            clip(resource: "Text/Part 1.xhtml", fragmentID: "a")
+        ]
+        let hrefs = clips.map { $0.textResourceHref.removingPercentEncoding ?? $0.textResourceHref }
+
+        XCTAssertEqual(ClipLocationMatcher.playableFragmentIDs(
+            for: "Text/Part 1.xhtml", clips: clips, clipResourceHrefs: hrefs
+        ), ["b", "a"])
+        let position = ClipLocationMatcher.chapterPosition(of: 3, clipResourceHrefs: hrefs)
+        XCTAssertEqual(position.number, 3)
+        XCTAssertEqual(position.count, 5)
+    }
+
     func testSavedPositionPrefersExactClipTiming() {
         let clips = [
             clip(resource: "Text/chapter.xhtml", fragmentID: "p1", begin: 1, end: 2),
@@ -24,6 +43,24 @@ final class ClipLocationMatcherTests: XCTestCase {
         )
 
         XCTAssertEqual(index, 1)
+    }
+
+    func testSavedPositionWithoutAFragmentRequiresExactTiming() {
+        for fragment in [nil, ""] {
+            let clips = [
+                clip(resource: "ch.xhtml", fragmentID: fragment, begin: 0, end: 5),
+                clip(resource: "ch.xhtml", fragmentID: fragment, begin: 6, end: 11)
+            ]
+            func match(begin: Double) -> Int? {
+                ClipLocationMatcher.savedPositionIndex(
+                    textResourceHref: "ch.xhtml", fragmentID: fragment,
+                    clipBegin: begin, clipEnd: begin + 5,
+                    clips: clips, clipResourceHrefs: normalized(clips), normalize: filename
+                )
+            }
+            XCTAssertEqual(match(begin: 6), 1)
+            XCTAssertNil(match(begin: 5))
+        }
     }
 
     func testSavedPositionFallsBackToFragmentWhenTimingChanges() {

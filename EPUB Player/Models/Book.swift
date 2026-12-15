@@ -22,16 +22,16 @@ enum MediaOverlayPreparationState: String, Codable {
 nonisolated protocol SavedPositionRecord: Identifiable, Codable, Hashable {
     var id: UUID { get }
     var chapterTitle: String? { get }
-    var locatorJSON: String? { get }
-    var resourceHref: String? { get }
+    var locatorJSON: String? { get set }
+    var resourceHref: String? { get set }
     var chapterProgress: Double? { get }
-    var clipText: String? { get }
-    var textResourceHref: String? { get }
-    var fragmentID: String? { get }
+    var clipText: String? { get set }
+    var textResourceHref: String? { get set }
+    var fragmentID: String? { get set }
     var clipBegin: Double? { get set }
     var clipEnd: Double? { get set }
-    var clipNumberInChapter: Int? { get }
-    var clipCountInChapter: Int? { get }
+    var clipNumberInChapter: Int? { get set }
+    var clipCountInChapter: Int? { get set }
     var createdAt: Date { get }
 }
 
@@ -107,6 +107,18 @@ nonisolated struct HistoryEntry: SavedPositionRecord {
     var clipNumberInChapter: Int?
     var clipCountInChapter: Int?
     var createdAt: Date = Date()
+
+    func isSamePosition(as other: HistoryEntry) -> Bool {
+        if textResourceHref != nil || other.textResourceHref != nil {
+            return textResourceHref == other.textResourceHref &&
+                fragmentID == other.fragmentID &&
+                clipBegin == other.clipBegin &&
+                clipEnd == other.clipEnd
+        }
+
+        return resourceHref == other.resourceHref &&
+            abs((chapterProgress ?? 0) - (other.chapterProgress ?? 0)) <= 0.01
+    }
 }
 
 nonisolated final class Book: ObservableObject, Identifiable, Codable, Hashable {
@@ -117,6 +129,9 @@ nonisolated final class Book: ObservableObject, Identifiable, Codable, Hashable 
     @Published var author: String
     @Published var originalFilename: String
     @Published var epubFilePath: String
+    /// Directory of the OPF inside the EPUB, including the trailing slash.
+    /// Empty for a root-level OPF, nil when the previous directory is unknown.
+    var packageDirectoryPrefix: String?
     @Published var coverImagePath: String?
     @Published var lastLocatorJSON: String?
     @Published var bookmarks: [Bookmark]
@@ -197,6 +212,7 @@ nonisolated final class Book: ObservableObject, Identifiable, Codable, Hashable 
         case author
         case originalFilename
         case epubFilePath
+        case packageDirectoryPrefix
         case coverImagePath
         case lastLocatorJSON
         case bookmarks
@@ -225,6 +241,7 @@ nonisolated final class Book: ObservableObject, Identifiable, Codable, Hashable 
         author = try container.decode(String.self, forKey: .author)
         originalFilename = try container.decode(String.self, forKey: .originalFilename)
         epubFilePath = try container.decode(String.self, forKey: .epubFilePath)
+        packageDirectoryPrefix = try container.decodeIfPresent(String.self, forKey: .packageDirectoryPrefix)
         coverImagePath = try container.decodeIfPresent(String.self, forKey: .coverImagePath)
         lastLocatorJSON = try container.decodeIfPresent(String.self, forKey: .lastLocatorJSON)
         bookmarks = try container.decodeIfPresent([Bookmark].self, forKey: .bookmarks) ?? []
@@ -253,6 +270,7 @@ nonisolated final class Book: ObservableObject, Identifiable, Codable, Hashable 
         try container.encode(author, forKey: .author)
         try container.encode(originalFilename, forKey: .originalFilename)
         try container.encode(epubFilePath, forKey: .epubFilePath)
+        try container.encodeIfPresent(packageDirectoryPrefix, forKey: .packageDirectoryPrefix)
         try container.encodeIfPresent(coverImagePath, forKey: .coverImagePath)
         try container.encodeIfPresent(lastLocatorJSON, forKey: .lastLocatorJSON)
         try container.encode(bookmarks, forKey: .bookmarks)
@@ -305,13 +323,6 @@ nonisolated final class Book: ObservableObject, Identifiable, Codable, Hashable 
         lastPlayedClipEnd = clipEnd
     }
 
-    func clearLastPlayedClip() {
-        lastPlayedTextResourceHref = nil
-        lastPlayedFragmentID = nil
-        lastPlayedClipBegin = nil
-        lastPlayedClipEnd = nil
-    }
-
     func addBookmark(_ bookmark: Bookmark) {
         bookmarks.append(bookmark)
     }
@@ -331,10 +342,9 @@ nonisolated final class Book: ObservableObject, Identifiable, Codable, Hashable 
     func recordHistory(
         _ entry: HistoryEntry,
         limit: Int = Book.defaultHistoryEntryLimit,
-        isSamePosition: (HistoryEntry, HistoryEntry) -> Bool,
         dropPriorMatchingSameReason: Bool = false
     ) {
-        if let newest = history.first, isSamePosition(newest, entry) {
+        if let newest = history.first, newest.isSamePosition(as: entry) {
             history.removeFirst()
         }
 
@@ -343,7 +353,7 @@ nonisolated final class Book: ObservableObject, Identifiable, Codable, Hashable 
         // only the most recent one remains (the newest-match above only covers
         // index 0, which interleaved entries can defeat).
         if dropPriorMatchingSameReason, let reason = entry.reason {
-            history.removeAll { $0.reason == reason && isSamePosition($0, entry) }
+            history.removeAll { $0.reason == reason && $0.isSamePosition(as: entry) }
         }
 
         history.insert(entry, at: 0)

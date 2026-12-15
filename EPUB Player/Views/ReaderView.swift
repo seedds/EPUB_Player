@@ -57,13 +57,6 @@ struct ReaderView: View {
     @State private var openingStatusMessage = "Opening EPUB..."
     @State private var openingSecondaryMessage: String?
     @State private var openingProgress: Double?
-    @State private var hasRestoredPlaybackState = false
-    /// Number of media-overlay reloads in flight. A reload transiently nils
-    /// `currentClipIndex`, which must NOT be mistaken for the user clearing
-    /// playback — otherwise a background re-import/cache refresh wipes the
-    /// saved resume point mid-session. Greater than zero means any such nil is
-    /// a reload artifact, not a user stop.
-    @State private var overlayReloadDepth = 0
 
     var body: some View {
         Group {
@@ -167,7 +160,8 @@ struct ReaderView: View {
             // Below the guard on purpose: pushing the chapter list is not a
             // reason for a synchronous full-state write; the debounced save from
             // the last clip change already covers it.
-            persistLastPlayedClip(immediately: true)
+            saveLastPlayedClip(playback.currentClip)
+            store.persistNow()
             lastHandledPlaybackStartClipKey = nil
             pendingDecorationClipKey = nil
             backgroundEnteredAt = nil
@@ -240,7 +234,6 @@ struct ReaderView: View {
             let orderHrefs = publication.readingOrder.map { normalizedResourceHref(for: $0.href) }
             self.readingOrderIndex = Dictionary(orderHrefs.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
             state = .ready(publication: publication, navigator: navigator)
-            normalizedClipResourceHrefs = playback.clips.map { normalizedResourceHref(for: $0.textResourceHref) }
             await restoreLastPlayedClipSelectionIfAvailable(with: navigator)
             refreshActiveChapterItemID()
         } catch {
@@ -253,8 +246,9 @@ struct ReaderView: View {
         switch newPhase {
         case .background:
             backgroundEnteredAt = Date()
-            if playback.currentClip != nil {
-                persistLastPlayedClip(immediately: true)
+            if let clip = playback.currentClip {
+                saveLastPlayedClip(clip)
+                store.persistNow()
             }
             playback.applicationDidEnterBackground()
         case .active:
@@ -398,9 +392,6 @@ struct ReaderView: View {
     private func readyReaderView(for navigator: EPUBNavigatorViewController) -> some View {
         readerSettingsObservers(for: navigator) {
             navigatorHost(for: navigator)
-            .onChange(of: playback.clips) { _, newClips in
-                normalizedClipResourceHrefs = newClips.map { normalizedResourceHref(for: $0.textResourceHref) }
-            }
             .onChange(of: playback.currentClipIndex) { oldIndex, newIndex in
                 handleCurrentClipChange(oldIndex: oldIndex, newIndex: newIndex, navigator: navigator)
             }
@@ -580,22 +571,9 @@ struct ReaderView: View {
 
     @MainActor
     private func loadMediaOverlaysIfAvailable() async {
-        // Guard the resume point: `playback.load` nils `currentClipIndex`, which
-        // fires `handleCurrentClipChange` -> `persistLastPlayedClip`. Without
-        // this guard a mid-session reload would clear the saved clip.
-        //
-        // This is a depth counter rather than a flag, for two reasons. A flag
-        // had to be cleared on a trailing main-actor hop to outlive SwiftUI's
-        // delivery of `.onChange`, which is a race: nothing guarantees the
-        // reset loses to the change notification, and when it won, the saved
-        // position was destroyed mid-session. And two reload triggers
-        // (`mediaOverlayPreparationState` and `mediaOverlayJSONPath`) both fire
-        // on a re-import, so a flag cleared by the first overlapping reload
-        // unguarded the second. Counting keeps the guard up until the last
-        // in-flight reload finishes, with no dependency on delivery timing.
-        overlayReloadDepth += 1
-        defer { overlayReloadDepth -= 1 }
-        await playback.load(for: book, from: try? book.resolvedMediaOverlayJSONURL())
+        guard await playback.load(for: book, from: try? book.resolvedMediaOverlayJSONURL()) else { return }
+        // Pair the paths with the current clips before any reader lookup can run.
+        normalizedClipResourceHrefs = playback.clips.map { normalizedResourceHref(for: $0.textResourceHref) }
     }
 
     private var readAloudStatusMessage: String? {
@@ -759,51 +737,16 @@ struct ReaderView: View {
     }
 
     @MainActor
-    private func persistLastPlayedClip(immediately: Bool = false) {
-        defer {
-            if immediately {
-                store.persistNow()
-            }
-        }
-
-        guard let clip = playback.currentClip else {
-            if ReaderView.shouldClearSavedClip(
-                hasRestoredPlaybackState: hasRestoredPlaybackState,
-                isReloadingOverlays: overlayReloadDepth > 0,
-                hasLoadedClips: !playback.clips.isEmpty
-            ) {
-                book.clearLastPlayedClip()
-            }
-            return
-        }
-
+    func saveLastPlayedClip(_ clip: EPUBMediaOverlayClip?) {
+        // A reload leaves the selection empty. Only content validation can
+        // invalidate the saved clip.
+        guard let clip else { return }
         book.updateLastPlayedClip(
             textResourceHref: normalizedResourceHref(for: clip.textResourceHref),
             fragmentID: clip.fragmentID,
             clipBegin: clip.clipBegin,
             clipEnd: clip.clipEnd
         )
-    }
-
-    /// Whether a nil current clip should clear the saved resume point.
-    ///
-    /// Only a genuine user stop should clear it. Three cases must NOT:
-    /// - Before playback state has been restored (the book is still opening).
-    /// - During a mid-session overlay reload, which transiently nils the clip
-    ///   index while clips are rebuilt (e.g. a background re-import or cache
-    ///   refresh). Clearing here wiped the saved position and stopped playback.
-    /// - Whenever there are no clips loaded. Stopping playback leaves the clips
-    ///   in place, so an empty clip list means they were torn down rather than
-    ///   stopped. This is the load-bearing check: unlike the reload flag, it
-    ///   reads observable state instead of inferring from timing, so it holds
-    ///   even if SwiftUI delivers the clip-index change after the reload that
-    ///   caused it has already returned.
-    nonisolated static func shouldClearSavedClip(
-        hasRestoredPlaybackState: Bool,
-        isReloadingOverlays: Bool,
-        hasLoadedClips: Bool
-    ) -> Bool {
-        hasRestoredPlaybackState && !isReloadingOverlays && hasLoadedClips
     }
 
     /// Whether the currently-playing clip should be attached to a
@@ -820,7 +763,6 @@ struct ReaderView: View {
 
     @MainActor
     private func restoreLastPlayedClipSelectionIfAvailable(with navigator: EPUBNavigatorViewController) async {
-        hasRestoredPlaybackState = true
         guard let restoredIndex = restoredLastPlayedClipIndex() else {
             navigator.apply(decorations: [], in: mediaOverlayDecorationGroup)
             return
@@ -888,41 +830,42 @@ struct ReaderView: View {
     }
 
     private var isCurrentLocationBookmarked: Bool {
-        matchingBookmark() != nil
+        guard let currentLocationReference else { return false }
+        return matchingBookmark(
+            visibleResourceHref: currentLocationReference.resourceHref,
+            chapterProgress: currentChapterProgress,
+            clip: playback.currentClip
+        ) != nil
     }
 
-    /// The bookmark representing the current reading position, if one exists.
-    /// When a clip is active, matches on the clip's identity; otherwise matches
-    /// a location bookmark in the same resource within a small progress window.
-    private func matchingBookmark() -> Bookmark? {
-        if let clip = playback.currentClip {
-            let clipResourceHref = normalizedResourceHref(for: clip.textResourceHref)
+    /// Use the same visible-resource rule as currentPositionSnapshot. A paused
+    /// clip can still be selected after the reader moves to another chapter.
+    func matchingBookmark(
+        visibleResourceHref: String,
+        chapterProgress: Double?,
+        clip: EPUBMediaOverlayClip?
+    ) -> Bookmark? {
+        if let clip, Self.shouldAttachClip(
+            clipResourceHref: normalizedResourceHref(for: clip.textResourceHref),
+            visibleResourceHref: visibleResourceHref
+        ) {
             return book.bookmarks.first { bookmark in
-                guard let bookmarkResourceHref = bookmark.textResourceHref else {
-                    return false
-                }
-                return normalizedResourceHref(for: bookmarkResourceHref) == clipResourceHref &&
+                guard let href = bookmark.textResourceHref else { return false }
+                return normalizedResourceHref(for: href) == visibleResourceHref &&
                     bookmark.fragmentID == clip.fragmentID &&
                     bookmark.clipBegin == clip.clipBegin &&
                     bookmark.clipEnd == clip.clipEnd
             }
         }
 
-        guard let currentLocationReference else {
-            return nil
-        }
-
         return book.bookmarks.first { bookmark in
             guard bookmark.textResourceHref == nil,
-                  let bookmarkResourceHref = bookmark.resourceHref,
-                  normalizedResourceHref(for: bookmarkResourceHref) == currentLocationReference.resourceHref
+                  let href = bookmark.resourceHref,
+                  normalizedResourceHref(for: href) == visibleResourceHref
             else {
                 return false
             }
-
-            let current = currentChapterProgress ?? 0
-            let saved = bookmark.chapterProgress ?? 0
-            return abs(current - saved) <= 0.01
+            return abs((chapterProgress ?? 0) - (bookmark.chapterProgress ?? 0)) <= 0.01
         }
     }
 
@@ -934,7 +877,11 @@ struct ReaderView: View {
             return
         }
 
-        if let existing = matchingBookmark() {
+        if let existing = matchingBookmark(
+            visibleResourceHref: normalizedResourceHref(for: locator.href.string),
+            chapterProgress: locator.locations.progression,
+            clip: playback.currentClip
+        ) {
             book.removeBookmark(id: existing.id)
             return
         }
@@ -995,7 +942,7 @@ struct ReaderView: View {
         if let clipIndex = playback.currentClipIndex,
            playback.clips.indices.contains(clipIndex) {
             let clip = playback.clips[clipIndex]
-            let clipResourceHref = normalizedResourceHref(for: clip.textResourceHref)
+            let clipResourceHref = normalizedClipResourceHrefs[clipIndex]
 
             // Only attach the playing clip when it belongs to the resource the
             // user is actually looking at. If they scrolled to another chapter
@@ -1009,11 +956,9 @@ struct ReaderView: View {
                 snapshot.clipBegin = clip.clipBegin
                 snapshot.clipEnd = clip.clipEnd
 
-                let chapterClipIndices = playback.clips.indices.filter { index in
-                    normalizedResourceHref(for: playback.clips[index].textResourceHref) == clipResourceHref
-                }
-                snapshot.clipCountInChapter = chapterClipIndices.count
-                snapshot.clipNumberInChapter = chapterClipIndices.firstIndex(of: clipIndex).map { $0 + 1 }
+                let position = ClipLocationMatcher.chapterPosition(of: clipIndex, clipResourceHrefs: normalizedClipResourceHrefs)
+                snapshot.clipNumberInChapter = position.number
+                snapshot.clipCountInChapter = position.count
             }
         }
 
@@ -1028,15 +973,11 @@ struct ReaderView: View {
             return
         }
 
-        // A "jumped from" breadcrumb is only meaningful when there is a settled
-        // clip to return to. During transient moments (e.g. a chapter-boundary
-        // auto-advance) the index can momentarily be unset, which would record a
-        // misleading position; skip those.
-        if reason == .jumpedFrom, playback.currentClipIndex == nil {
+        let snapshot = currentPositionSnapshot(for: locator)
+        // Text-only jumps can return through the locator without a selected clip.
+        if reason == .jumpedFrom, snapshot.clip == nil, snapshot.locatorJSON == nil {
             return
         }
-
-        let snapshot = currentPositionSnapshot(for: locator)
         Task { @MainActor in
             let clipText = await readClipText(for: snapshot.clip, with: navigator)
             let entry = HistoryEntry(
@@ -1054,24 +995,8 @@ struct ReaderView: View {
                 clipCountInChapter: snapshot.clipCountInChapter
             )
 
-            book.recordHistory(
-                entry,
-                isSamePosition: isSameHistoryPosition,
-                dropPriorMatchingSameReason: reason == .jumpedFrom
-            )
+            book.recordHistory(entry, dropPriorMatchingSameReason: reason == .jumpedFrom)
         }
-    }
-
-    private func isSameHistoryPosition(_ lhs: HistoryEntry, _ rhs: HistoryEntry) -> Bool {
-        if lhs.textResourceHref != nil || rhs.textResourceHref != nil {
-            return lhs.textResourceHref == rhs.textResourceHref &&
-                lhs.fragmentID == rhs.fragmentID &&
-                lhs.clipBegin == rhs.clipBegin &&
-                lhs.clipEnd == rhs.clipEnd
-        }
-
-        return lhs.resourceHref == rhs.resourceHref &&
-            abs((lhs.chapterProgress ?? 0) - (rhs.chapterProgress ?? 0)) <= 0.01
     }
 
     @MainActor
@@ -1502,7 +1427,7 @@ struct ReaderView: View {
         let logNewResource = newIndex.flatMap { playback.clips.indices.contains($0) ? normalizedResourceHref(for: playback.clips[$0].textResourceHref) : nil }
         DebugLog.shared.log("[highlight] handleCurrentClipChange \(String(describing: oldIndex)) -> \(String(describing: newIndex)) | oldRes=\(String(describing: logOldResource)) newRes=\(String(describing: logNewResource)) | currentLocation=\(String(describing: currentLocationReference?.resourceHref)) | oldKey=\(String(describing: logOldClipKey)) newKey=\(String(describing: logNewClipKey))")
         applyCurrentClipDecoration(with: navigator)
-        persistLastPlayedClip()
+        saveLastPlayedClip(playback.currentClip)
         refreshActiveChapterItemID()
 
         guard let newIndex,
@@ -1857,22 +1782,11 @@ struct ReaderView: View {
     }
 
     private func playableFragmentIDs(for resourceHref: String) -> [String] {
-        var fragmentIDs: [String] = []
-        var seen = Set<String>()
-
-        for clip in playback.clips {
-            guard normalizedResourceHref(for: clip.textResourceHref) == resourceHref,
-                  let fragmentID = clip.fragmentID,
-                  !fragmentID.isEmpty,
-                  seen.insert(fragmentID).inserted
-            else {
-                continue
-            }
-
-            fragmentIDs.append(fragmentID)
-        }
-
-        return fragmentIDs
+        ClipLocationMatcher.playableFragmentIDs(
+            for: resourceHref,
+            clips: playback.clips,
+            clipResourceHrefs: normalizedClipResourceHrefs
+        )
     }
 
     private enum PlayableViewportPosition: String, CaseIterable {
@@ -1907,13 +1821,12 @@ struct ReaderView: View {
                     return clipIndex
                 }
             }
+        } else if let index = firstClipIndex(forResourceHref: visibleResourceHref) {
+            // SMIL can target the whole document without a fragment ID.
+            return index
         }
 
-        if let laterClipIndex = firstClipIndex(afterResourceHref: visibleResourceHref) {
-            return laterClipIndex
-        }
-
-        return nil
+        return firstClipIndex(afterResourceHref: visibleResourceHref)
     }
 
     @MainActor

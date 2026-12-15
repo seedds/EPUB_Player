@@ -140,9 +140,13 @@ final class UploadServerController: ObservableObject {
     func start(store: AppStateStore) {
         guard server == nil else { return }
 
-        let authConfig: UploadServerAuthConfig = store.uploadServerRequiresPassword && !store.uploadServerPassword.isEmpty
-            ? .makeProtected(password: store.uploadServerPassword)
-            : .open
+        guard let authConfig = UploadServerAuthConfig(
+            requiresPassword: store.uploadServerRequiresPassword,
+            password: store.uploadServerPassword
+        ) else {
+            status = .failed("Enter a password before starting the server.")
+            return
+        }
         let server = LocalUploadServer(port: port, authConfig: authConfig)
         server.onUploadStarted = { [weak self] snapshot in
             Task { @MainActor in
@@ -506,7 +510,7 @@ final class UploadServerController: ObservableObject {
         let filename = try epubFilename(from: requestedFilename)
 
         let fileManager = FileManager.default
-        let libraryDirectory = try AppStorage.booksDirectory()
+        let libraryDirectory = try AppStorage.booksDirectory(create: false)
         let destinationURL = libraryDirectory.appendingPathComponent(filename, isDirectory: false)
         let sourceURL = try book.resolvedEPUBFileURL()
 
